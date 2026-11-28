@@ -56,6 +56,12 @@ type vehicle struct {
 	lastArrival time.Time
 	reboots     uint64
 
+	// From the newest HEARTBEAT: whether the vehicle is armed, and when that was
+	// heard, on the gateway's clock. Read by Vehicles for the status endpoint.
+	armed       bool
+	systemState string
+	heartbeatAt time.Time
+
 	// The last published ts, to the millisecond the contract carries, and whether it
 	// was on the vehicle's clock (gnss) or the gateway's (estimated, or bare arrival).
 	lastTS     time.Time
@@ -103,6 +109,7 @@ func (a *Aggregator) Apply(f mavlink.Frame, arrival time.Time) {
 		v.metrics["armed"] = hb.Armed()
 		v.metrics["custom_mode"] = float64(hb.CustomMode)
 		v.metrics["system_state"] = mavlink.SystemState(hb.SystemStatus)
+		v.armed, v.systemState, v.heartbeatAt = hb.Armed(), mavlink.SystemState(hb.SystemStatus), arrival
 		return
 	}
 
@@ -224,6 +231,32 @@ func (a *Aggregator) vehicle(sysID uint8) *vehicle {
 }
 
 // Reboots is how many autopilot reboots the gateway has seen, per system id.
+// VehicleState is what the gateway last heard from one vehicle's HEARTBEAT.
+type VehicleState struct {
+	SystemID      uint8     `json:"system_id"`
+	ObjectKey     string    `json:"object_key"`
+	Armed         bool      `json:"armed"`
+	SystemState   string    `json:"system_state"`
+	LastHeartbeat time.Time `json:"last_heartbeat"`
+}
+
+// Vehicles lists every vehicle that has sent a HEARTBEAT, by system id. A
+// reader decides how old a heartbeat may be; the gateway only reports it.
+func (a *Aggregator) Vehicles() []VehicleState {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := []VehicleState{}
+	for id, v := range a.vehicles {
+		if v.heartbeatAt.IsZero() {
+			continue
+		}
+		out = append(out, VehicleState{SystemID: id, ObjectKey: a.ObjectKey(id), Armed: v.armed,
+			SystemState: v.systemState, LastHeartbeat: v.heartbeatAt.UTC()})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SystemID < out[j].SystemID })
+	return out
+}
+
 func (a *Aggregator) Reboots() map[uint8]uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()

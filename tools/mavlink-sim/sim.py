@@ -16,6 +16,7 @@ a known answer. Drone N booted N * 7 s before the simulator started, and its UTC
     uv run tools/mavlink-sim/sim.py --drones 5 --seconds 30
     uv run tools/mavlink-sim/sim.py --rate-hz 50 --clock-skew-ms 250
     uv run tools/mavlink-sim/sim.py --no-system-time     # no GNSS time: the gateway estimates
+    uv run tools/mavlink-sim/sim.py --land-after 40      # armed and flying for 40 s, then landed
 
 Without uv:  pip install pymavlink && python tools/mavlink-sim/sim.py
 """
@@ -48,6 +49,7 @@ class Drone:
         self.height_m = 40.0 + 15.0 * sysid
         self.battery_v = 25.2 - 0.1 * sysid
         self.angle = sysid * 1.3
+        self.landed = False
 
     def step(self, dt: float, elapsed_ms: int, slow: bool) -> None:
         mav = self.link.mav
@@ -80,9 +82,10 @@ class Drone:
             mav.heartbeat_send(
                 MAV.MAV_TYPE_QUADROTOR,
                 MAV.MAV_AUTOPILOT_ARDUPILOTMEGA,
-                MAV.MAV_MODE_FLAG_SAFETY_ARMED | MAV.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                3,  # ArduCopter AUTO
-                MAV.MAV_STATE_ACTIVE,
+                MAV.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+                | (0 if self.landed else MAV.MAV_MODE_FLAG_SAFETY_ARMED),
+                9 if self.landed else 3,  # ArduCopter LAND, else AUTO
+                MAV.MAV_STATE_STANDBY if self.landed else MAV.MAV_STATE_ACTIVE,
             )
             if self.system_time:
                 mav.system_time_send(int((time.time() + self.skew_s) * 1e6), boot_ms)
@@ -98,6 +101,8 @@ def main() -> None:
     parser.add_argument("--rate-hz", type=float, default=10, help="position and attitude rate per drone")
     parser.add_argument("--clock-skew-ms", type=float, default=0, help="drone N's UTC runs N times this far ahead")
     parser.add_argument("--no-system-time", action="store_true", help="send no SYSTEM_TIME, as without GNSS time")
+    parser.add_argument("--land-after", type=float, default=0,
+                        help="after this many seconds every drone lands and disarms, and holds still (0 = never)")
     args = parser.parse_args()
     if not 1 <= args.drones <= 250:
         parser.error("--drones must be 1-250")
@@ -114,6 +119,11 @@ def main() -> None:
     try:
         while not args.seconds or time.monotonic() - start < args.seconds:
             elapsed_ms = int((time.monotonic() - start) * 1000)
+            if args.land_after and elapsed_ms >= args.land_after * 1000 and not drones[0].landed:
+                print(f"landed and disarmed after {args.land_after:g} s", flush=True)
+                for drone in drones:
+                    drone.landed = True
+                    drone.speed_mps = 0.0
             for drone in drones:
                 drone.step(dt, elapsed_ms, slow=tick % every == 0)
             tick += 1

@@ -78,6 +78,7 @@ seconds. A failure is logged once, and the link counts as connected only when by
 | `-rate-hz` | | `1` | Messages per vehicle per second, up to 50. Use 10 or more for bench work |
 | `-client-id` | `GATEWAY_CLIENT_ID` | `mavlink-gateway` | MQTT client id; must be unique per gateway |
 | `-dry-run` | | off | Print `topic payload` lines, do not connect |
+| `-status-addr` | `GATEWAY_STATUS_ADDR` | off | Serve `GET /vehicles` here, e.g. `127.0.0.1:14560`: each vehicle's last HEARTBEAT (armed, system state, when heard). Read-only. The node's S.1apo agent reads it and will not stop this gateway while one of its vehicles is armed |
 
 ## What it publishes
 

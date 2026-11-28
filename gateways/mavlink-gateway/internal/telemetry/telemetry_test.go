@@ -262,3 +262,33 @@ func TestReanchoringOnGNSSMayStepBack(t *testing.T) {
 		t.Fatalf("the correction was held or mis-stamped: %+v", out)
 	}
 }
+
+// Vehicles reports each vehicle's last HEARTBEAT: armed or not, and when.
+func TestVehiclesReportsArmedState(t *testing.T) {
+	a := NewAggregator(Config{TenantID: tenant, ObjectType: "CommercialDrone", Vehicles: map[uint8]string{1: "DRN-0001"}})
+	if v := a.Vehicles(); len(v) != 0 {
+		t.Fatalf("before any heartbeat: %+v", v)
+	}
+	t0 := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	a.Apply(attitude(1000), t0) // telemetry without a heartbeat says nothing about arming
+	if v := a.Vehicles(); len(v) != 0 {
+		t.Fatalf("a vehicle with no heartbeat was listed: %+v", v)
+	}
+	armed := heartbeat()
+	armed.Payload[6] = 128 // MAV_MODE_FLAG_SAFETY_ARMED
+	a.Apply(armed, t0)
+	v := a.Vehicles()
+	if len(v) != 1 || !v[0].Armed || v[0].ObjectKey != "DRN-0001" || v[0].SystemState != "ACTIVE" || !v[0].LastHeartbeat.Equal(t0) {
+		t.Fatalf("armed: %+v", v)
+	}
+	a.Apply(heartbeat(), t0.Add(time.Second))
+	if v := a.Vehicles(); v[0].Armed || !v[0].LastHeartbeat.Equal(t0.Add(time.Second)) {
+		t.Fatalf("disarmed: %+v", v)
+	}
+	gcs := heartbeat()
+	gcs.SysID, gcs.Payload[5] = 255, 8 // a ground station: MAV_AUTOPILOT_INVALID
+	a.Apply(gcs, t0)
+	if v := a.Vehicles(); len(v) != 1 {
+		t.Fatalf("a ground station was listed as a vehicle: %+v", v)
+	}
+}

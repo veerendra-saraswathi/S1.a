@@ -18,6 +18,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"regexp"
@@ -60,6 +61,8 @@ func main() {
 	rateHz := flag.Float64("rate-hz", 1, "messages published per vehicle per second")
 	dryRun := flag.Bool("dry-run", false, "print 'topic payload' lines to stdout instead of publishing")
 	clientID := flag.String("client-id", env("GATEWAY_CLIENT_ID", "mavlink-gateway"), "MQTT client id (unique per gateway)")
+	statusAddr := flag.String("status-addr", env("GATEWAY_STATUS_ADDR", ""),
+		"serve GET /vehicles (each vehicle's last HEARTBEAT: armed, state, when) on this address, e.g. 127.0.0.1:14560; off when empty")
 	flag.Parse()
 
 	if !uuidPattern.MatchString(*tenant) {
@@ -109,6 +112,12 @@ func main() {
 	stats.Store(&mavlink.Stats{})
 
 	go receive(ctx, src, first, agg, &stats)
+	if *statusAddr != "" {
+		if err := serveStatus(ctx, *statusAddr, agg); err != nil {
+			log.Fatalf("-status-addr: %v", err)
+		}
+		log.Printf("vehicle status on http://%s/vehicles", *statusAddr)
+	}
 
 	publish := time.NewTicker(time.Duration(float64(time.Second) / *rateHz))
 	defer publish.Stop()
@@ -254,6 +263,25 @@ func readLink(link input.Link, datagram bool, parser *mavlink.Parser, agg *telem
 			return received, err
 		}
 	}
+}
+
+// serveStatus answers GET /vehicles with what the gateway last heard from each
+// vehicle. It is read-only and meant for the node's own agent: the delivery
+// layer will not stop this gateway while one of its vehicles is armed.
+func serveStatus(ctx context.Context, addr string, agg *telemetry.Aggregator) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /vehicles", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"now": time.Now().UTC(), "vehicles": agg.Vehicles()})
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go srv.Serve(ln)
+	context.AfterFunc(ctx, func() { srv.Close() })
+	return nil
 }
 
 // reboots lists autopilots seen rebooting, e.g. " | reboots 2=1", or nothing.
