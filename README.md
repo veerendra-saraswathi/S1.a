@@ -220,6 +220,7 @@ help` lists every target. Flags, published metrics and known limits are in the
 | [Technical paper](docs/technical-paper.md) | The design argument, how it was verified, and what is open |
 | [Tech stack](docs/tech-stack.md) | Every technology in use or planned, and why it was chosen |
 | [Benchmarks](docs/benchmarks.md) | Gateway cost and end-to-end latency per hop, measured, with the conditions |
+| [Compliance record](docs/compliance-record.md) | Proposed: aircraft, pilots, permissions and flights as one record, with a pre-flight gate over a cited regulatory profile |
 | [Connectors](connectors/README.md) | Both contracts, what a document becomes in S2, and where the connectors are thin |
 | [Gateway](gateways/mavlink-gateway/README.md) | Flags, published metrics, and the parser's limits |
 

@@ -1,0 +1,155 @@
+# The compliance record
+
+**Status:** Proposed, 2026-11-29. Nothing here is built yet.
+
+## Decision
+
+Make the civil-aviation compliance record the spine of Samanvaya's drone ontology. Every aircraft, pilot, permission, flight and maintenance action is a first-class object, linked to the engineering record S1.a already keeps. Before a flight, one governed action answers **"is this flight legal, and can we prove it?"**, and the answer is kept with its evidence.
+
+Three choices carry it:
+
+1. **A new ontology pack, `flight-compliance`.** It sits in S1.a beside `drone-engineering` and requires both that pack and S2's `core-fleet`. It holds the record: registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
+2. **The regulations live in a separate regulatory profile, not in the ontology.** Each rule is a versioned Rego rule, and each rule carries:
+   - the text it implements
+   - its source
+   - the date it was last reviewed, and who reviewed it
+
+   India is the first profile. The ontology stays the same in every country; only the profile changes.
+3. **A pre-flight gate, `authoriseFlight`.** It works like the build gate. The policy reads the aircraft, pilot, build, insurance and permission the request names, through `policy_context`. It then allows the flight, or refuses it with every unmet rule as a reason. Either way the decision is audited.
+
+## Why
+
+A civilian operator is judged on compliance. Customers, insurers and the regulator each ask some form of the same question:
+
+- was this aircraft registered, certified and insured on the day?
+- was this pilot certified for this aircraft?
+- was the airspace permission in place?
+- was the software it flew cleared?
+- what happened on the flight, and what was done about it?
+
+Today that answer is assembled by hand from portals, spreadsheets and e-mail. S1.a already makes the engineering half of it a query: requirement, build, test run, clearance. The compliance record adds the operational half and joins the two at the flight.
+
+This matters more to a civilian drone company than a general-purpose operating picture does. It is what keeps the company flying, insured and selling.
+
+## What the record holds
+
+```mermaid
+flowchart LR
+    TC[TypeCertificate] -- certifies --> D[CommercialDrone]
+    REG[AircraftRegistration] -- registers --> D
+    INS[InsurancePolicy] -- covers --> D
+    PC[PilotCertificate] -- held by --> P[RemotePilot]
+    FA[FlightAuthorisation] -- permits --> F[Flight]
+    D -- flew --> F
+    P -- piloted --> F
+    B[SoftwareBuild] -- ran on --> F
+    M[InspectionMission] -- flown as --> F
+    F -- raised --> O[Occurrence]
+    MR[MaintenanceRecord] -- maintains --> D
+    WO[WorkOrder] -- recorded as --> MR
+    O -. may open .-> WO
+```
+
+| Object type | What it records | Key properties |
+|---|---|---|
+| `AircraftRegistration` | The aircraft's registration and unique identification number (UIN) | `uin`, `category` (NANO, MICRO, SMALL, MEDIUM, LARGE), `status`, `issuedOn`, `document` (media) |
+| `TypeCertificate` | Certification of a drone model | `certificateNo`, `model`, `issuedBy`, `validUntil`, `document` |
+| `RemotePilot` | A person who flies for the company | `pilotId`, `name` (marked `pii`) |
+| `PilotCertificate` | A remote pilot certificate (RPC) | `certificateNo`, `categories`, `issuedBy` (the training organisation), `validUntil` |
+| `InsurancePolicy` | Third-party liability cover | `policyNo`, `insurer`, `coverAmount`, `validFrom`, `validUntil` |
+| `FlightAuthorisation` | Permission for an area and time | `zone` (GREEN, YELLOW, RED), `permissionRef` (the official portal's reference), `area` (geoshape), `ceilingM`, `windowStart`, `windowEnd`, `status` |
+| `Flight` | One flight, as flown | `flightId`, `takeoffAt`, `landedAt`, `maxAltitudeM`, `status`, and the track from telemetry |
+| `MaintenanceRecord` | Work done on an aircraft | `kind`, `doneOn`, `doneBy`, `flightHoursAt` |
+| `Occurrence` | An incident or accident | `severity`, `occurredAt`, `reportedToRegulatorOn`, `summary` |
+
+Documents (certificates, policies, permissions) are stored as media references, so the evidence travels with the record.
+
+### Actions
+
+Every change goes through a governed action, with the same rules S2 applies everywhere: validated parameters, one policy decision and an audited result.
+
+| Action | Who | Approval |
+|---|---|---|
+| `recordRegistration`, `recordTypeCertificate`, `recordPilotCertificate`, `recordInsurance` | compliance officer | a second person, so no one person both enters and checks a certificate |
+| `requestFlightAuthorisation`, `recordPermissionGranted` | operations | none; the permission itself comes from the official portal |
+| `authoriseFlight` | pilot or operations | the policy decides. Agents may not request it |
+| `closeFlight` | operations, from telemetry | none. It compares the track with the authorised area and ceiling, and raises an `Occurrence` for any exceedance |
+| `reportOccurrence`, `recordOccurrenceReported` | anyone / compliance officer | none / none |
+| `recordMaintenance` | maintenance | none; it closes the `WorkOrder` it names |
+
+## The regulatory profile
+
+```
+policies/compliance/
+  profile.rego            the gate: allow only when every rule in the active profile holds
+  india/
+    rules.rego            one rule per requirement, each returning its reason when unmet
+    rules.json            per rule: id, what it requires, source, effective date, reviewed on, reviewed by, CONFIRMED or TO_CONFIRM
+    rules_test.rego       a passing and a failing case for every rule
+```
+
+The rules are kept out of the ontology for three reasons:
+
+- **They change.** India's rules have been amended in 2022 and 2023, and services have moved from the Digital Sky portal to eGCA. A rule change should be a reviewed policy commit with its tests, not an ontology migration.
+- **Sources disagree.** Public summaries differ on whether nano drones need a UIN, on when a micro drone needs a certified pilot, and on when services moved to eGCA. Every rule therefore records its source and a status. A rule marked `TO_CONFIRM` is still enforced, using the stricter reading, and refusal messages name it as unconfirmed. The system never passes a flight because a rule was uncertain.
+- **Other countries reuse the record.** Registration, pilot certification, operating permission, insurance and incident reporting exist in every civil regime. An EU or US profile is a new folder, not a new ontology.
+
+### First rules for India, all `TO_CONFIRM` until checked against the official text
+
+| Rule | Requirement as publicly summarised |
+|---|---|
+| IN-REG-1 | The aircraft has a registration with a UIN, and its status is active. Applied to nano drones too until the exemption is confirmed |
+| IN-TC-1 | Its model holds a valid type certificate, unless the aircraft is nano |
+| IN-RPC-1 | The pilot holds a valid remote pilot certificate for the aircraft's category. Required for commercial flights of micro drones and anything above 2 kg; until confirmed, required for every commercial flight above nano |
+| IN-INS-1 | Third-party insurance is valid for the whole flight window, unless the aircraft is nano |
+| IN-AIR-1 | A green-zone flight stays at or below 120 m above ground. A yellow- or red-zone flight needs a granted `FlightAuthorisation` whose area and window contain the flight |
+| IN-SW-1 | The build installed on the aircraft is `CLEARED_FOR_FLIGHT` (S1.a's build gate). This is a company rule, not a regulatory one |
+| IN-MX-1 | There is no open `Anomaly` against a flight-critical subsystem, and no maintenance is overdue. Also a company rule |
+
+Before the first rule is marked `CONFIRMED`, a person qualified in Indian aviation law checks it against the official rule text. That is a step for the company, not for the software.
+
+## Boundaries
+
+- **No command path.** `authoriseFlight` produces a record, not a control. Nothing in S2 arms, blocks or commands an aircraft. Where the regulations require a permission check on the aircraft itself (India's No Permission, No Take-off), the aircraft and the official system do that. We record the permission's reference and check it.
+- **Official portals stay the system of record for filings.** Registration, certificates and airspace permissions are applied for on the government portals. The record holds their references and documents. An integration with a portal API comes later, and only if one is published.
+- **Not legal advice.** The profile encodes the company's reading of the rules, reviewed by a qualified person. It does not replace that review.
+- **Personal data.** Pilot identities and certificates are personal data. They carry a `pii` marking, so only roles cleared for it can read them, and the profile records retention periods. India's data-protection law, the Digital Personal Data Protection Act 2023, applies.
+
+## Alternatives considered
+
+| Alternative | Why not |
+|---|---|
+| Compliance properties on `CommercialDrone` (a UIN field, an insurance expiry) | No history: a renewal overwrites the old policy. A certificate shared by many aircraft can't be modelled. And the evidence for a past flight is lost |
+| Rules written straight into the action's Rego, without sources or status | The rules are disputed and change. An unsourced rule can't be reviewed, and a wrong one fails silently |
+| A separate off-the-shelf compliance tool | It can't see builds, test runs or telemetry, so the question still spans two systems. That is exactly the problem S1.a exists to remove |
+| Leave compliance to the official portals alone | They hold filings, not the company's evidence that each flight met them, and they don't connect to engineering |
+
+## Plan
+
+| | Delivers | Done when |
+|---|---|---|
+| C0 | The `flight-compliance` pack and the India profile skeleton, every rule `TO_CONFIRM` with its source | The pack applies to a live S2, and `make policy-test` runs a passing and a failing case for every rule |
+| C1 | `authoriseFlight` behind the profile | A seeded flight is refused with each unmet rule named, then allowed once the record is complete; both decisions are in the audit chain |
+| C2 | `closeFlight` from telemetry | A SITL sortie closes into a `Flight` with its track. A sortie flown above its ceiling raises an `Occurrence` |
+| C3 | Workshop views and triage rules | An aircraft's compliance page shows what is valid and what expires next. A triage queue lists insurance and certificates expiring within 30 days |
+| C4 | The evidence bundle | For one flight, an export of every record, document and audit entry that justified it, verifiable offline |
+
+Later: an EU or US profile, and SORA-style risk assessments as a rule that larger operations must meet.
+
+## Open questions
+
+1. Which countries the company will operate in first, and so which profiles come after India.
+2. Who in the company owns the rule review, and how often it runs.
+3. Whether the official portals publish an API for permissions and certificates, and in what format the permission artefact comes.
+4. The aircraft categories and kinds of operation the company actually flies. They decide which rules apply first.
+
+## Sources consulted
+
+Public summaries, used only to draft the rules. None replaces the official text.
+
+- [Drone Rules 2021: Digital Sky, UIN and Pilot Certificates](https://productgrowth.in/insights/deeptech/drone-rules-2021-digital-sky-remote-pilot/)
+- [Do You Need a Drone Licence in India? RPC Rules 2026](https://goxone.com/blog/drone-licence-india)
+- [Drone Survey Permission in India: Digital Sky](https://datapkt.com/insights/drone-survey-permissions-india.html)
+- [DGCA Drone Rules 2026: compliance guide](https://www.autoabode.com/blog/dgca-drone-rules-2026-compliance-guide-india)
+- [Khaitan & Co: The Drone Rules 2021](https://khaitanco.com/thought-leaderships/The-Drone-Rules-2021-Giving-wings-to-the-drone-industry-in-India)
+- [Ministry of Civil Aviation press release on the Drone Rules 2021](https://pib.gov.in/PressReleasePage.aspx?PRID=1757850)
