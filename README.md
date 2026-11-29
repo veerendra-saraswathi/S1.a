@@ -6,7 +6,7 @@ S1.a connects a commercial drone fleet and its engineering tools to
 [Samanvaya 2 (S2)](https://github.com/veerendra-saraswathi/S2), an open-source data
 platform. Live telemetry from the aircraft, results from the test benches and artifacts
 from the software pipeline all land in one model, where they can be queried, acted on
-under policy, and audited. Civilian use only.
+under policy, and audited. Civilian use only — see [Civilian use](#civilian-use).
 
 ## The problem
 
@@ -222,6 +222,29 @@ help` lists every target. Flags, published metrics and known limits are in the
 | [Benchmarks](docs/benchmarks.md) | Gateway cost and end-to-end latency per hop, measured, with the conditions |
 | [Connectors](connectors/README.md) | Both contracts, what a document becomes in S2, and where the connectors are thin |
 | [Gateway](gateways/mavlink-gateway/README.md) | Flags, published metrics, and the parser's limits |
+
+## Civilian use
+
+Samanvaya is built for civilian commercial work: inspection of utilities, bridges, tunnels
+and mines; precision agriculture; warehouse and site logistics; surveying; search and
+rescue and disaster response. Every requirement is written against one of these uses.
+A requirement that cannot name a civilian use is not taken on.
+
+Samanvaya does not build, and will not accept changes that add:
+
+- detection, tracking or identification of people as a target, or surveillance of people
+- weapons, payload release or anything meant to cause harm
+- jamming, spoofing or any other electronic attack, or operation in contested airspace
+- a command path from S1.a, S2 or an AI agent into a vehicle's control loop. The gateways
+  are receive-only, and a vehicle's own controller and its pilot own its safety
+
+Two modules are easily read the wrong way, so their uses are fixed here. **M1** navigates
+without GNSS where satellites cannot reach: in tunnels, culverts and mines, under bridges,
+indoors, and at night for search and rescue. **M5** simulates civilian missions in civil
+airspace: inspection, survey, delivery and response. A mixed team of aerial and ground
+robots, if one is added, works a farm, a warehouse, a survey site or a disaster area.
+
+Documents describe each capability by what it does, not by a product it resembles.
 
 ## Scope
 

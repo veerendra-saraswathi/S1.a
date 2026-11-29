@@ -6,14 +6,16 @@ This document describes how S1.a is put together, how data moves through it, and
 
 Project Samanvaya defines six product modules for a commercial drone company. Each produces data that the others need.
 
-| Module | What it is | What it produces |
-|---|---|---|
-| M1 | Navigation without GNSS at night, on a Jetson-class computer | Flight datasets, position estimates, flight trial results |
-| M2 | Anomaly detection on hardware-in-the-loop (HILS) benches | Pass/fail verdicts, anomaly windows, root-cause attributions |
-| M3 | Generated aviation software documents (SRS, SDD, ICD, STP, STR) | Requirements and documents with traceability |
-| M4 | Offline multi-agent software engineering platform | Source code, builds, unit and SITL test reports |
-| M5 | Multi-drone simulator on real GIS terrain | Simulated missions and telemetry |
-| M6 | Real-time visual twin of actuators and gimbals | Fault classifications |
+| Module | What it is | Civilian use | What it produces |
+|---|---|---|---|
+| M1 | Navigation without GNSS at night, on a Jetson-class computer | Inspection in tunnels, culverts, mines, under bridges and indoors; night search and rescue | Flight datasets, position estimates, flight trial results |
+| M2 | Anomaly detection on hardware-in-the-loop (HILS) benches | Catching a faulty build on the bench before it flies | Pass/fail verdicts, anomaly windows, root-cause attributions |
+| M3 | Generated aviation software documents (SRS, SDD, ICD, STP, STR) | The evidence a civil aviation regulator, a customer or an insurer asks for | Requirements and documents with traceability |
+| M4 | Offline multi-agent software engineering platform | Engineering on sites where customer IP may not leave the building | Source code, builds, unit and SITL test reports |
+| M5 | Multi-drone simulator on real GIS terrain | Rehearsing inspection, survey, delivery and response missions in civil airspace | Simulated missions and telemetry |
+| M6 | Real-time visual twin of actuators and gimbals | Predictive maintenance of a commercial fleet | Fault classifications |
+
+Every module is for civilian use only; the README's [Civilian use](../README.md#civilian-use) section lists what Samanvaya will not build.
 
 S1.a is the integration layer. It does not implement the modules. It moves their outputs into S2 and defines the model they are stored in.
 
