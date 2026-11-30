@@ -16,15 +16,19 @@ Docker (openpolicyagent/opa). It checks, and fails on, any of:
 3. two consecutive entries (seq n, n+1) that do not link;
 4. a decision citing a policy input the bundle lacks, or whose bytes do not hash to the
    digest the entry cites;
-5. a decision that the bundle's policies, re-run on its kept input, decide differently;
+5. a policy revision whose kept modules do not hash to it, a decision citing a revision the
+   bundle lacks, or a decision that its own revision's policies, re-run on its kept input,
+   decide differently (decisions from before S2 recorded revisions are re-run on the
+   policies served at export, and said to be);
 6. with an anchor in the bundle: an entry it covers without a valid Merkle inclusion proof
    against the anchor's root, or an anchor for another tenant; and with `--anchor-copy`
    (the anchor fetched from the locked bucket independently, `fetch_anchor.py`), an anchor
    that differs from that copy.
 
 It says what it cannot prove: without `--anchor-copy`, that the bundle's anchor is the one
-in the bucket; that the policies are those served at decision time; and that
-`record/flight.json` (the state at export) is current.
+in the bucket; for decisions from before S2 recorded policy revisions, that the policies
+are those served at decision time; and that `record/flight.json` (the state at export)
+is current.
 """
 
 from __future__ import annotations
@@ -331,36 +335,86 @@ def check_anchor(
     return size, proven
 
 
-def rerun(z: zipfile.ZipFile, entries: list[dict[str, Any]], inputs: dict[str, bytes], report: Report) -> int:
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        for name in z.namelist():
-            if name.startswith("policies/") and name.endswith(".rego"):
-                target = root / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(z.read(name))
-        opa = Opa(root / "policies")
-        try:
-            cache: dict[tuple[str, str], tuple[bool, list[str]]] = {}
-            count = 0
-            for entry in entries:
-                policy = policy_of(entry)
-                if policy is None or policy.get("input") not in inputs:
-                    continue
-                key = (policy["path"], policy["input"])
-                if key not in cache:
-                    cache[key] = opa.decide(policy["path"], inputs[policy["input"]])
-                allowed, reasons = cache[key]
-                recorded = (entry.get("details") or {}).get("reasons")
-                if entry["event_type"] == "action.denied":
-                    if allowed or sorted(recorded or []) != reasons:
-                        report.fail(f"seq {entry['seq']}: refused for {recorded}, but re-run gives {reasons or 'allow'}")
-                elif not allowed:
-                    report.fail(f"seq {entry['seq']}: {entry['event_type']}, but re-run refuses it: {reasons}")
-                count += 1
-            return count
-        finally:
-            opa.close()
+def policy_revision(sources: list[str]) -> str:
+    """A bundle's revision: SHA-256 of its modules' sources, sorted, as a compact JSON list.
+    A copy of S2's packages/s2-common/src/s2_common/policy_bundle.py."""
+    listed = json.dumps(sorted(sources), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(listed.encode()).hexdigest()
+
+
+def check_revisions(z: zipfile.ZipFile, entries: list[dict[str, Any]], report: Report) -> dict[str, list[str]]:
+    """The policies of every revision a decision cites, each checked against its name."""
+    kept: dict[str, list[str]] = {}
+    for name in z.namelist():
+        if name.startswith("policy-bundles/") and name.endswith(".json"):
+            rev = name.removeprefix("policy-bundles/").removesuffix(".json")
+            doc = json.loads(z.read(name))
+            sources = list((doc.get("modules") or {}).values())
+            if doc.get("revision") != rev or policy_revision(sources) != rev:
+                report.fail(f"{name}: its modules do not give revision {rev[:12]}…")
+                continue
+            kept[rev] = sources
+    for entry in entries:
+        rev = (policy_of(entry) or {}).get("revision")
+        if rev and rev not in kept:
+            report.fail(f"seq {entry['seq']}: cites policy revision {rev[:12]}…, which the bundle lacks")
+    return kept
+
+
+def rerun(
+    z: zipfile.ZipFile,
+    entries: list[dict[str, Any]],
+    inputs: dict[str, bytes],
+    revisions: dict[str, list[str]],
+    report: Report,
+) -> tuple[int, int]:
+    """Re-run each decision on the policies that made it: its revision's, or, for decisions
+    recorded before S2 kept revisions, the policies served at export. Returns (on its own
+    revision, on the export-time policies)."""
+    groups: dict[str | None, list[dict[str, Any]]] = {}
+    for entry in entries:
+        policy = policy_of(entry)
+        if policy is None or policy.get("input") not in inputs:
+            continue
+        rev = policy.get("revision")
+        if rev is not None and rev not in revisions:
+            continue  # already reported missing
+        groups.setdefault(rev, []).append(entry)
+    counts = {True: 0, False: 0}
+    for rev, group in groups.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "policies"
+            if rev is None:
+                for name in z.namelist():
+                    if name.startswith("policies/") and name.endswith(".rego"):
+                        target = Path(tmp) / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(z.read(name))
+            else:
+                root.mkdir()
+                for i, source in enumerate(revisions[rev]):
+                    (root / f"module-{i:03d}.rego").write_text(source)
+            opa = Opa(root)
+            try:
+                cache: dict[tuple[str, str], tuple[bool, list[str]]] = {}
+                for entry in group:
+                    policy = policy_of(entry) or {}
+                    key = (policy["path"], policy["input"])
+                    if key not in cache:
+                        cache[key] = opa.decide(policy["path"], inputs[policy["input"]])
+                    allowed, reasons = cache[key]
+                    recorded = (entry.get("details") or {}).get("reasons")
+                    if entry["event_type"] == "action.denied":
+                        if allowed or sorted(recorded or []) != reasons:
+                            report.fail(
+                                f"seq {entry['seq']}: refused for {recorded}, but re-run gives {reasons or 'allow'}"
+                            )
+                    elif not allowed:
+                        report.fail(f"seq {entry['seq']}: {entry['event_type']}, but re-run refuses it: {reasons}")
+                    counts[rev is not None] += 1
+            finally:
+                opa.close()
+    return counts[True], counts[False]
 
 
 def main() -> None:
@@ -388,7 +442,8 @@ def main() -> None:
             for e in entries
             if not policy_of(e) and e["event_type"] in {"action.requested", "action.executed", "action.denied"}
         ]
-        reran = 0 if args.no_rerun or not inputs else rerun(z, entries, inputs, report)
+        revisions = check_revisions(z, entries, report)
+        reran = (0, 0) if args.no_rerun or not inputs else rerun(z, entries, inputs, revisions, report)
 
     flight = manifest.get("flight")
     print(f"{args.bundle}: flight {flight}, exported {manifest.get('exported_at')} by {manifest.get('exported_by')}")
@@ -402,7 +457,12 @@ def main() -> None:
     if args.no_rerun:
         print(f"  decisions        {len(decisions)} cite kept inputs; not re-run (--no-rerun)")
     else:
-        print(f"  decisions        {reran} of {len(decisions)} re-run with the bundle's policies, same outcome")
+        own, export_time = reran
+        print(
+            f"  decisions        {own + export_time} of {len(decisions)} re-run, same outcome:"
+            f" {own} on the policy revision that made them ({len(revisions)} revision(s) checked),"
+            f" {export_time} on the policies served at export"
+        )
     if legacy:
         report.note(f"{len(legacy)} decisions predate S2 keeping inputs and cannot be re-run: seq {legacy[:10]}…")
     for e in entries:
@@ -414,7 +474,11 @@ def main() -> None:
             "The anchor was not compared with the locked bucket's copy: fetch it with"
             " tools/evidence/fetch_anchor.py and pass --anchor-copy to close that."
         )
-    report.note("Not proven: that the bundle's policies are the ones served when each decision was made.")
+    if reran[1]:
+        report.note(
+            f"{reran[1]} decision(s) predate S2 recording policy revisions: re-run on the policies served at"
+            " export, which need not be those that made them."
+        )
     report.note("record/flight.json is the state at export, for reading; nothing above relies on it.")
 
     for note in report.notes:

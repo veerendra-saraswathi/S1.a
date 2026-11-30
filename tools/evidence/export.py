@@ -212,6 +212,9 @@ def main() -> None:
     }
     files |= {f"policy-inputs/{d}.json": b for d, b in inputs.items()}
     files |= {f"policies/{name}": raw.encode() for name, raw in policies.items()}
+    # The policies of every revision a decision cites, as S2 kept them.
+    revisions = sorted({r for e in bundle_entries if (r := ((e.get("details") or {}).get("policy") or {}).get("revision"))})
+    files |= {f"policy-bundles/{r}.json": s2.get(f"/v1/audit/policy-bundles/{r}").content for r in revisions}
     files["README.md"] = readme(args.flight, flight, bundle_entries).encode()
     if anchor is not None:
         # The anchor exactly as written to the locked bucket, where it was written, and
@@ -250,7 +253,10 @@ def main() -> None:
 
     decisions = [e for e in bundle_entries if e.get("details", {}).get("policy")]
     print(f"{path}: {len(bundle_entries)} audit entries, {len(decisions)} of them decisions with kept inputs,")
-    print(f"  {len(inputs)} policy inputs, {len(policies)} policy modules, chain head seq {head['seq']}")
+    print(
+        f"  {len(inputs)} policy inputs, {len(revisions)} policy revision(s), {len(policies)} modules served at"
+        f" export, chain head seq {head['seq']}"
+    )
     if anchor:
         print(f"  anchored: every entry proven in the tree of {anchor['tree_size']} anchored at {anchor['store_key']}")
     else:
@@ -311,7 +317,8 @@ def readme(key: str, flight: dict[str, Any], entries: list[dict[str, Any]]) -> s
         "- `anchor/`: the chain's anchor as written to a write-once bucket, where, and each entry's proof",
         "- `audit/entries.json`: the audit entries, unredacted, each re-hashable",
         "- `policy-inputs/<sha256>.json`: what each decision was asked, byte for byte",
-        "- `policies/`: the Rego the policy engine served at export",
+        "- `policy-bundles/<revision>.json`: the policies each decision's revision names, as S2 kept them",
+        "- `policies/`: the Rego the policy engine served at export, for decisions older than revisions",
         "- `record/flight.json`: the flight and its linked objects as they stood at export",
         "",
         "This bundle holds personal data.",

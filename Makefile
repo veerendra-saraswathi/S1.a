@@ -137,7 +137,7 @@ install-policy:  ## copy the build gate's policy and the regulatory profile into
 	cp $(POLICY) $(S2_DIR)/policies/s2/actions/
 	mkdir -p $(S2_DIR)/policies/s2/compliance
 	cp $(COMPLIANCE)/india.rego $(COMPLIANCE)/profile.rego $(COMPLIANCE)/authorise.rego $(COMPLIANCE)/close.rego $(S2_DIR)/policies/s2/compliance/
-	@echo "installed. S2's OPA reloads on save; if a gate request is denied with no reason, docker restart s2-opa"
+	@echo "installed. Now: cd $(S2_DIR) && make policy-reload (S2's OPA serves a bundle with a revision, not the files)"
 
 build:  ## compile the MAVLink gateway to bin/mavlink-gateway
 	@mkdir -p bin

@@ -310,3 +310,57 @@ def test_entries_newer_than_the_anchor_are_not_proven(files: dict[str, bytes]) -
 def test_no_anchor_is_said_not_assumed(files: dict[str, bytes]) -> None:
     result, report = _anchor_check(files)
     assert result is None and any("No anchor" in n for n in report.notes)
+
+
+# --------------------------------------------------------------------------- #
+# Policy revisions: each decision names the policies that made it
+# --------------------------------------------------------------------------- #
+
+
+def _revisioned(files: dict[str, bytes], sources: list[str], cite: str | None = None) -> dict[str, bytes]:
+    rev = verify.policy_revision(sources)
+    entries = json.loads(files["audit/entries.json"])
+    for e in entries:
+        if verify.policy_of(e):
+            e["details"]["policy"]["revision"] = cite or rev
+    # Re-hash the chain so only the revision checks are under test.
+    prev = "00" * 32
+    for e in entries:
+        e["prev_hash"] = prev
+        e["entry_hash"] = prev = verify.entry_hash(e)
+    body = json.dumps({"modules": {f"m{i}.rego": s for i, s in enumerate(sources)}, "revision": rev}).encode()
+    return {**files, "audit/entries.json": json.dumps(entries).encode(), f"policy-bundles/{rev}.json": body}
+
+
+def _revision_check(files: dict[str, bytes]) -> tuple[dict[str, list[str]], list[str]]:
+    z = _bundle(files)
+    report = verify.Report()
+    kept = verify.check_revisions(z, json.loads(z.read("audit/entries.json")), report)
+    return kept, report.failures
+
+
+def test_a_cited_revision_is_present_and_hashes_to_its_name(files: dict[str, bytes]) -> None:
+    sources = ["package s2.compliance.authorise\nallow := true\n"]
+    kept, failures = _revision_check(_revisioned(files, sources))
+    assert failures == [] and list(kept.values()) == [sources]
+
+
+def test_altered_policies_no_longer_give_their_revision(files: dict[str, bytes]) -> None:
+    sources = ["package s2.compliance.authorise\nallow := true\n"]
+    good = _revisioned(files, sources)
+    name = next(n for n in good if n.startswith("policy-bundles/"))
+    doc = json.loads(good[name])
+    doc["modules"]["m0.rego"] = "package s2.compliance.authorise\nallow := false\n"
+    _, failures = _revision_check({**good, name: json.dumps(doc).encode()})
+    rev = name.removeprefix("policy-bundles/").removesuffix(".json")
+    assert failures[0] == f"{name}: its modules do not give revision {rev[:12]}…"
+
+
+def test_a_cited_revision_the_bundle_lacks_fails(files: dict[str, bytes]) -> None:
+    missing = "ab" * 32
+    bad = _revisioned(files, ["package a\n"], cite=missing)
+    _, failures = _revision_check(bad)
+    assert failures == [
+        f"seq 1: cites policy revision {missing[:12]}…, which the bundle lacks",
+        f"seq 2: cites policy revision {missing[:12]}…, which the bundle lacks",
+    ]
