@@ -1,5 +1,8 @@
 # build output
 bin/
+
+# evidence bundles hold personal data: never committed
+/evidence/
 *.test
 *.out
 

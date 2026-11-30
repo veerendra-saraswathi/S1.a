@@ -1,0 +1,215 @@
+"""The offline verifier: re-hashing as PostgreSQL does, and catching every kind of tampering.
+
+    make test-evidence
+
+Re-running decisions needs a policy engine; `make verify-evidence` does that on a real bundle.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import sys
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import verify
+
+REAL = json.loads((Path(__file__).parent / "testdata" / "entries.json").read_text())
+
+
+# What PostgreSQL 18 printed for `'<json>'::jsonb::text`, captured from the S2 stack.
+@pytest.mark.parametrize(
+    ("value", "postgres"),
+    [
+        (
+            {"b": 1, "a": 2, "aa": 3, "B": 4, "é": 5, "ab": [1, 2.5, -0.0001, 1e-07, 1e20, 3.0, 12345678901234567890]},
+            (
+                '{"B": 4, "a": 2, "b": 1, "aa": 3, "ab": [1, 2.5, -0.0001, 0.0000001, 100000000000000000000, 3.0,'
+                ' 12345678901234567890], "é": 5}'
+            ),
+        ),
+        (
+            {"text": 'quote " slash \\ tab \t newline \n bell \x07 del \x7f slash / ünïcode 🚁'},
+            '{"text": "quote \\" slash \\\\ tab \\t newline \\n bell \\u0007 del \x7f slash / ünïcode 🚁"}',
+        ),
+        (
+            {"nested": {"list": [], "obj": {}, "null": None, "t": True, "f": False}},
+            '{"nested": {"f": false, "t": true, "obj": {}, "list": [], "null": null}}',
+        ),
+        (["x", {"zz": 1, "z": 2}], '["x", {"z": 2, "zz": 1}]'),
+        (0.1, "0.1"),
+    ],
+)
+def test_renders_jsonb_as_postgres_does(value: Any, postgres: str) -> None:
+    assert verify.jsonb_text(value) == postgres
+
+
+def test_real_entries_rehash_and_link() -> None:
+    report = verify.Report()
+    assert verify.check_entries(REAL, report) == len(REAL) - 1
+    assert report.failures == []
+
+
+def test_a_changed_entry_no_longer_hashes() -> None:
+    entries = copy.deepcopy(REAL)
+    entries[0]["details"]["changes"][0]["after"]["plannedCeilingM"] = 120
+    entries[2]["actor_id"] = "someone-else"
+    report = verify.Report()
+    verify.check_entries(entries, report)
+    assert report.failures == [
+        f"seq {entries[0]['seq']}: its content does not hash to its entry_hash",
+        f"seq {entries[2]['seq']}: its content does not hash to its entry_hash",
+    ]
+
+
+def test_a_removed_entry_breaks_the_link_only_where_it_is_checked() -> None:
+    entries = copy.deepcopy(REAL)
+    del entries[1]  # seq n, n+2: not consecutive, so nothing claims they link
+    report = verify.Report()
+    assert verify.check_entries(entries, report) == len(entries) - 2
+    assert report.failures == []
+
+    forged = copy.deepcopy(REAL)
+    forged[1]["prev_hash"] = "00" * 32  # re-hashed to match, so linked to neither neighbour
+    forged[1]["entry_hash"] = verify.entry_hash(forged[1])
+    report = verify.Report()
+    verify.check_entries(forged, report)
+    assert report.failures == [
+        f"seq {forged[1]['seq']}: does not link to seq {forged[0]['seq']}",
+        f"seq {forged[2]['seq']}: does not link to seq {forged[1]['seq']}",
+    ]
+
+
+def test_a_redacted_entry_cannot_be_checked() -> None:
+    entries = copy.deepcopy(REAL[:1])
+    entries[0]["redacted"] = True
+    report = verify.Report()
+    verify.check_entries(entries, report)
+    assert report.failures == [f"seq {entries[0]['seq']}: redacted, so it cannot be re-hashed"]
+
+
+# --------------------------------------------------------------------------- #
+# A whole bundle: built here, then tampered with
+# --------------------------------------------------------------------------- #
+
+
+def _chain(inputs: dict[str, bytes]) -> list[dict[str, Any]]:
+    """Three entries, hashed with the verifier's own function (checked above against real ones)."""
+    prev = "00" * 32
+    entries = []
+    for seq, (event, digest) in enumerate(
+        [("action.executed", next(iter(inputs))), ("action.denied", list(inputs)[1]), ("object.upserted", None)],
+        start=1,
+    ):
+        details: dict[str, Any] = {"parameters": {"flightId": "FLT-T"}}
+        if digest:
+            details["policy"] = {"path": "s2/compliance/authorise", "input": digest}
+        entry = {
+            "id": f"00000000-0000-0000-0000-00000000000{seq}",
+            "tenant_id": "00000000-0000-0000-0000-0000000000aa",
+            "seq": seq,
+            "occurred_at": f"2026-11-30T12:00:0{seq}.000001Z",
+            "actor_type": "user",
+            "actor_id": "user-operator",
+            "on_behalf_of": None,
+            "event_type": event,
+            "resource_type": "action_type",
+            "resource_id": "authoriseFlight",
+            "outcome": "denied" if event == "action.denied" else "success",
+            "policy_decision_id": None,
+            "trace_id": None,
+            "details": details,
+            "prev_hash": prev,
+        }
+        entry["entry_hash"] = prev = verify.entry_hash(entry)
+        entries.append(entry)
+    return entries
+
+
+def _bundle(files: dict[str, bytes], *, extra: dict[str, bytes] | None = None) -> zipfile.ZipFile:
+    manifest = {
+        "format": verify.FORMAT,
+        "flight": "FLT-T",
+        "files": {name: hashlib.sha256(body).hexdigest() for name, body in files.items()},
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        z.writestr("manifest.json", json.dumps(manifest))
+        for name, body in {**files, **(extra or {})}.items():
+            z.writestr(name, body)
+    return zipfile.ZipFile(io.BytesIO(buffer.getvalue()))
+
+
+@pytest.fixture
+def files() -> dict[str, bytes]:
+    inputs = {}
+    for doc in ({"stage": "request", "n": 1}, {"stage": "request", "n": 2}):
+        body = json.dumps({"input": doc}, sort_keys=True, separators=(",", ":")).encode()
+        inputs[hashlib.sha256(body).hexdigest()] = body
+    out = {f"policy-inputs/{d}.json": b for d, b in inputs.items()}
+    out["audit/entries.json"] = json.dumps(_chain(inputs)).encode()
+    out["policies/s2/compliance/authorise.rego"] = b"package s2.compliance.authorise\n"
+    return out
+
+
+def _check(z: zipfile.ZipFile) -> list[str]:
+    report = verify.Report()
+    verify.check_files(z, report)
+    entries = json.loads(z.read("audit/entries.json"))
+    verify.check_entries(entries, report)
+    verify.check_inputs(z, entries, report)
+    return report.failures
+
+
+def test_an_intact_bundle_passes(files: dict[str, bytes]) -> None:
+    assert _check(_bundle(files)) == []
+
+
+def test_files_must_be_the_manifests(files: dict[str, bytes]) -> None:
+    assert _check(_bundle(files, extra={"notes.txt": b"trust me"})) == ["notes.txt: in the bundle but not in its manifest"]
+
+    z = _bundle(files)
+    swapped = {**files, "policies/s2/compliance/authorise.rego": b"package s2.compliance.authorise\nallow := true\n"}
+    manifest = json.loads(z.read("manifest.json"))
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as out:
+        out.writestr("manifest.json", json.dumps(manifest))
+        for name, body in swapped.items():
+            out.writestr(name, body)
+    assert _check(zipfile.ZipFile(io.BytesIO(buffer.getvalue()))) == [
+        "policies/s2/compliance/authorise.rego: its SHA-256 is not the manifest's"
+    ]
+
+
+def test_inputs_must_be_present_and_be_what_was_cited(files: dict[str, bytes]) -> None:
+    name = next(n for n in files if n.startswith("policy-inputs/"))
+    digest = name.removeprefix("policy-inputs/").removesuffix(".json")
+
+    missing = {n: b for n, b in files.items() if n != name}
+    assert _check(_bundle(missing)) == [f"seq 1: cites policy input {digest[:12]}…, which the bundle lacks"]
+
+    # Re-listed in the manifest, so only the digest the entry cites can catch it.
+    altered = {**files, name: files[name].replace(b'"n":1', b'"n":9')}
+    assert _check(_bundle(altered)) == [f"{name}: does not hash to its digest"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"result": {"allow": True, "deny": []}}, (True, [])),
+        ({"result": {"allow": True, "deny": ["b", "a"]}}, (False, ["a", "b"])),
+        ({"result": {"allow": False}}, (False, ["not allowed by policy"])),
+        ({"result": {"deny": "oops"}}, (False, ["malformed deny set"])),
+        ({}, (False, ["policy returned no decision"])),
+    ],
+)
+def test_reads_a_decision_as_s2_does(body: dict[str, Any], expected: tuple[bool, list[str]]) -> None:
+    assert verify.outcome(body) == expected

@@ -1,6 +1,6 @@
 # The compliance record
 
-**Status:** Proposed, 2026-11-29. Nothing here is built yet.
+**Status:** Built, C0 to C4 done 2026-11-30 (proposed 2026-11-29). The regulatory rules stay `TO_CONFIRM` until a qualified person checks them against the official text.
 
 ## Decision
 
@@ -112,6 +112,32 @@ Limits, written on the record:
 - **Height is measured above the take-off point**, not above the ground under the aircraft. Over flat ground they agree; over a slope or a building they don't.
 - **The numbers come from the closer.** It runs with an operator's credentials, and the policy judges the numbers it's given. A service identity for it, and S2 computing the figures itself, come later.
 - **The track and the area.** Before closing, the closer reads the drone's positions from take-off to landing (`GET .../positions`, added to S2 for this) and records them as a `FlightTrack` (`recordTrack`). Both close actions name the track. The policy checks that it belongs to the flight, and asks PostGIS whether it lies inside the flight's planned area: leaving it is an exceedance. A flight planned without an area, which only a green-zone flight can be, has none to leave. The closer checks the same thing itself, to choose the action and describe the occurrence, and S2's answer decides.
+### The evidence bundle (C4)
+
+`tools/evidence/export.py` (`make evidence FLIGHT=...`) writes one flight's evidence to a zip. It signs in as an auditor, who must be cleared for every marking on the record, because a redacted entry can't be checked. The zip holds:
+
+- **The flight's decisions.** Every audit entry for an action that names the flight: planned, refused, authorised, tracked, closed.
+- **The evidence the gate saw.** Every object in those decisions' inputs is evidence: the registration, the type certificate, insurance, maintenance records, the pilot and their certificates, the permit, the build and the track. The zip carries every audit entry that wrote one of these objects, or linked it to the aircraft, with each execution's request and approval. So it shows who entered each piece of evidence and who checked it. The flight and its aircraft are the subjects. Their state as the gate saw it is in the inputs, so their own unrelated writes, such as the aircraft's position updates, are left out.
+- **The inputs.** The exact input each decision was given. S2 now keeps it, append-only, under its SHA-256, and the decision's audit entry cites that digest, so the hash chain commits to what the policy saw (S2 `docs/architecture/audit-hash.md`).
+- **The policies.** The Rego S2's policy engine was serving at export.
+- **The state at export.** The flight and its linked objects, and the chain's head and S2's own verification of it.
+
+`tools/evidence/verify.py` (`make verify-evidence BUNDLE=...`) checks the zip without S2. It needs only the Python standard library, plus `opa` or Docker for the re-runs. It fails when:
+
+- a file isn't listed in the manifest, or doesn't match its digest there;
+- an audit entry doesn't re-hash. It computes the hash the way S2's database does, by reproducing PostgreSQL's `jsonb` text;
+- two consecutive entries don't link;
+- a cited input is missing or doesn't match its digest;
+- re-running a decision gives a different outcome. It POSTs each kept input, byte for byte, to a policy engine that serves only the bundle's Rego.
+
+Limits, written on the record:
+
+- **Membership in S2's chain is not proven offline.** The bundle links entries only where their sequence numbers are consecutive, and the chain isn't yet anchored outside S2. To close the gap, compare the entries with S2's `/v1/audit`, or with a head hash recorded somewhere S2 doesn't control. The exporter prints the manifest's SHA-256 for that.
+- **The policies are those served at export**, not necessarily those served at decision time. A changed policy shows up as a re-run that disagrees. S2 doesn't yet record a policy bundle revision with each decision.
+- **Documents are references.** Certificates and permits hold `media_ref` URIs, and the bundle carries the references, not the files.
+- **Decisions made before S2 kept inputs can't be re-run.** Their entries still re-hash. The verifier lists them.
+- **The bundle holds personal data**, such as the pilot's record. It's handled like the record it came from, and `evidence/` is never committed.
+
 ## The regulatory profile
 
 ```
@@ -172,7 +198,7 @@ Before the first rule is marked `CONFIRMED`, a person qualified in Indian aviati
 | C2 | `closeFlight` from telemetry | Done 2026-11-30, without the track. On the Compose stack, ArduCopter SITL flew as DRN-0002 to 30 m. `FLT-DEMO-0002`, authorised to 25 m, closed with occurrence `OCC-FLT-DEMO-0002-1` ("reached 30.1 m against an authorised ceiling of 25 m"). `FLT-DEMO-0004`, authorised to 60 m, closed plainly. 88 policy tests. Needs S2's core-fleet 0.5.0 for the two series. Still to do: the track (since done, below) |
 | C2b | The track and the area | Done 2026-11-30. S2 serves positions and answers `covered_by` in PostGIS. Yellow-zone flights under a ±300 m permit, on SITL as DRN-0002: `FLT-DEMO-0006`, planned at ±400 m, was refused under IN-AIR-1 with everything else in order. `FLT-DEMO-0005`, at ±150 m, was authorised, flew, recorded a 1,071-position track and closed plainly. `FLT-DEMO-0007`, at ±30 m, was authorised, flew outside it and closed with `OCC-FLT-DEMO-0007-1` ("its track left its planned area"). 98 policy tests. Needs S2 branch `flight-geometry` |
 | C3 | Workshop views and triage rules | Done 2026-11-30. In S2's Workshop, `/aircraft/:key` shows an aircraft's registration, type certificates, insurance, inspection and open flight-critical anomalies, each valid, expiring or lapsed, with what expires next and what the gate will refuse on. `/flights/:key` shows a flight's plan beside what was flown, its occurrence, and its permit, planned area and track on a map. Pack 0.5.0 adds four Triage queues: insurance, type certificates and pilot certificates expiring within 30 days, and authorised flights whose window has ended (`flightsToClose`). They use S2's new relative dates, `{days_from_now: N}`. Checked in the browser on the Compose stack: `DRN-0002`'s page, `FLT-DEMO-0007` with its track outside its planned area, and `POL-DEMO-12` in the insurance queue. Needs S2 branch `compliance-views` |
-| C4 | The evidence bundle | For one flight, an export of every record, document and audit entry that justified it, verifiable offline |
+| C4 | The evidence bundle | Done 2026-11-30. S2 now keeps every policy decision's input, append-only under its SHA-256, and cites it from the decision's audit entry. Audit entries expose what their hash covers, and the dev auditor holds `marking:pii`. `FLT-DEMO-0008` was planned and authorised in the yellow zone (±150 m under a ±300 m permit), refused a second authorisation, flown on SITL as DRN-0002 and closed plainly. Its bundle holds 33 audit entries: the flight's 6 decisions and the 27 that entered or approved its evidence. It also holds 9 kept inputs and 9 policy modules. `make verify-evidence` re-hashed every entry, checked 27 links and re-ran all 9 kept decisions under OPA with the same outcome, including the refusal's reason. Altering one refusal message in a copy's Rego made it fail on that decision. Offline, every one of the live chain's 13,694 entries re-hashed. 17 verifier tests. Needs S2 branch `evidence-inputs` |
 
 Later: an EU or US profile, and SORA-style risk assessments as a rule that larger operations must meet.
 

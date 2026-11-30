@@ -54,6 +54,11 @@ jobs:
           make test-compliance S2_DIR=.s2
           uv run tools/apply-pack/apply.py ontologies/flight-compliance/pack.yaml --dry-run
 
+      # The evidence verifier: it re-hashes entries as S2's database does, and catches a
+      # changed entry, file, input or broken link.
+      - name: Evidence bundle verifier tests
+        run: make test-evidence
+
       - name: Build, test, fly SITL, write the record
         run: uv run tools/pipeline/pipeline.py --sitl dry
 

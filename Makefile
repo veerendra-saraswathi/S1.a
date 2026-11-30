@@ -16,6 +16,7 @@
 #   make apply-compliance apply the flight-compliance pack to S2 (after make seed)
 #   make flight-demo      plan a flight: refused, record completed, then authorised
 #   make close-flight FLIGHT=...  close an authorised flight from its telemetry
+#   make evidence FLIGHT=...      export a flight's evidence bundle; make verify-evidence BUNDLE=...
 #   make gate        walk a build through the gate, from record to bench pass
 #   make bench       end-to-end latency per hop at increasing load (needs S2 up)
 #   make soak        one load for an hour, judged a minute at a time (DRONES=100 MINUTES=60)
@@ -72,7 +73,7 @@ REPORT   ?= $(CONNECTORS)/examples/TR-HILS-0058.json
 RECORD   ?= $(CONNECTORS)/examples/BLD-FC-2026.11.4.json
 
 .DEFAULT_GOAL := help
-.PHONY: help soak test test-gateway test-gateway-linux test-connectors check-contract test-policy test-compliance install-policy apply-compliance flight-demo close-flight build build-can run run-dry \
+.PHONY: help soak test test-gateway test-gateway-linux test-connectors check-contract test-policy test-compliance install-policy apply-compliance flight-demo close-flight evidence verify-evidence test-evidence build build-can run run-dry \
         sim sitl-image sitl sitl-gw sitl-fly sitl-stop sitl-fleet sitl-fleet-gw sitl-fleet-fly sitl-fleet-stop pipeline pipeline-dry can-dry can-run can-golden bench bench-go seed seed-dry submit-bench submit-bench-dry submit-build submit-build-dry gate \
         golden lint fmt clean
 
@@ -118,6 +119,17 @@ flight-demo:  ## plan a flight, see the pre-flight gate refuse it, complete its 
 close-flight:  ## close an authorised flight from its telemetry: make close-flight FLIGHT=FLT-DEMO-0002
 	@test -n "$(FLIGHT)" || { echo "set FLIGHT, e.g. make close-flight FLIGHT=FLT-DEMO-0002"; exit 1; }
 	uv run tools/close-flight/close.py $(FLIGHT)
+
+evidence:  ## export a flight's evidence bundle into evidence/, as the auditor: make evidence FLIGHT=FLT-DEMO-0008
+	@test -n "$(FLIGHT)" || { echo "set FLIGHT, e.g. make evidence FLIGHT=FLT-DEMO-0008"; exit 1; }
+	uv run tools/evidence/export.py $(FLIGHT)
+
+verify-evidence:  ## verify an evidence bundle offline (opa or Docker): make verify-evidence BUNDLE=evidence/....zip
+	@test -n "$(BUNDLE)" || { echo "set BUNDLE, e.g. make verify-evidence BUNDLE=evidence/FLT-DEMO-0008-....zip"; exit 1; }
+	uv run tools/evidence/verify.py $(BUNDLE)
+
+test-evidence:  ## the verifier's tests: re-hashing, tampering, and a real bundle's entries
+	uv run --quiet --with pytest pytest -q tools/evidence
 
 install-policy:  ## copy the build gate's policy and the regulatory profile into the S2 checkout, where S2's OPA serves them
 	@test -d $(S2_DIR)/policies/s2/actions || { echo "no S2 checkout at $(S2_DIR); set S2_DIR"; exit 1; }

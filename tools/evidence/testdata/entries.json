@@ -1,0 +1,250 @@
+[
+  {
+    "id": "01a22d8e-75e9-7d22-935a-a55972a62575",
+    "tenant_id": "00000000-0000-0000-0000-000000000001",
+    "seq": 13698,
+    "occurred_at": "2026-11-30T17:44:00.745996Z",
+    "actor_type": "user",
+    "actor_id": "a34fa24e-dba3-4d9c-aa34-647c003b5c49",
+    "on_behalf_of": null,
+    "event_type": "action.executed",
+    "resource_type": "action_execution",
+    "resource_id": "01a22d8e-75b3-7a9b-b2d5-850af2520676",
+    "outcome": "success",
+    "policy_decision_id": "fe6af997-2e3d-4441-bac1-ef137b57c7a0",
+    "trace_id": null,
+    "details": {
+      "action": "planFlight",
+      "policy": {
+        "path": "s2/actions/standard",
+        "input": "d1789fe6b83a7b754b2261ffb8c712a1d5b4a6ed3c432d135fdd1d227238f175"
+      },
+      "changes": [
+        {
+          "op": "create_object",
+          "after": {
+            "status": "PLANNED",
+            "purpose": "SITL sortie",
+            "commercial": true,
+            "plannedEnd": "2026-11-30T18:44:00Z",
+            "plannedArea": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    78.3479584,
+                    17.4392017
+                  ],
+                  [
+                    78.3507832,
+                    17.4392017
+                  ],
+                  [
+                    78.3507832,
+                    17.4418966
+                  ],
+                  [
+                    78.3479584,
+                    17.4418966
+                  ],
+                  [
+                    78.3479584,
+                    17.4392017
+                  ]
+                ]
+              ]
+            },
+            "plannedZone": "YELLOW",
+            "plannedStart": "2026-11-30T17:44:00Z",
+            "plannedCeilingM": 60
+          },
+          "before": null,
+          "object": "Flight/FLT-DEMO-0008"
+        },
+        {
+          "op": "create_link",
+          "link": "flownBy",
+          "object": "Flight/FLT-DEMO-0008",
+          "target": "CommercialDrone/DRN-0002",
+          "changed": true
+        },
+        {
+          "op": "create_link",
+          "link": "pilotedBy",
+          "object": "Flight/FLT-DEMO-0008",
+          "target": "RemotePilot/PLT-DEMO-1",
+          "changed": true
+        },
+        {
+          "op": "create_link",
+          "link": "flewBuild",
+          "object": "Flight/FLT-DEMO-0008",
+          "target": "SoftwareBuild/BLD-FC-2026.11.4",
+          "changed": true
+        }
+      ],
+      "parameters": {
+        "buildId": "BLD-FC-2026.11.4",
+        "droneId": "DRN-0002",
+        "pilotId": "PLT-DEMO-1",
+        "purpose": "SITL sortie",
+        "flightId": "FLT-DEMO-0008",
+        "commercial": true,
+        "plannedEnd": "2026-11-30T18:44:00Z",
+        "plannedArea": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [
+                78.3479584,
+                17.4392017
+              ],
+              [
+                78.3507832,
+                17.4392017
+              ],
+              [
+                78.3507832,
+                17.4418966
+              ],
+              [
+                78.3479584,
+                17.4418966
+              ],
+              [
+                78.3479584,
+                17.4392017
+              ]
+            ]
+          ]
+        },
+        "plannedZone": "YELLOW",
+        "plannedStart": "2026-11-30T17:44:00Z",
+        "plannedCeilingM": 60
+      },
+      "writebacks": 0
+    },
+    "entry_hash": "a4175e1c04c00d0a89efb344e322843350fd58bb579b1a5cd7d267473acace40",
+    "redacted": false,
+    "prev_hash": "b1161f335190be816fd9fd5b3fe08a176d7b832b780c5284137a577aace6b278"
+  },
+  {
+    "id": "01a22d8e-760d-7f2b-a828-65122c5f0f40",
+    "tenant_id": "00000000-0000-0000-0000-000000000001",
+    "seq": 13699,
+    "occurred_at": "2026-11-30T17:44:00.782109Z",
+    "actor_type": "user",
+    "actor_id": "a34fa24e-dba3-4d9c-aa34-647c003b5c49",
+    "on_behalf_of": null,
+    "event_type": "action.executed",
+    "resource_type": "action_execution",
+    "resource_id": "01a22d8e-75ff-74cf-8557-efe6b3937388",
+    "outcome": "success",
+    "policy_decision_id": "30f7e892-158b-42b1-b5b7-8a1160b8f047",
+    "trace_id": null,
+    "details": {
+      "action": "attachAuthorisation",
+      "policy": {
+        "path": "s2/actions/standard",
+        "input": "801405614f49a97d694e2c95bb95c3828c8c5cee1720286e290aa2518a79a25a"
+      },
+      "changes": [
+        {
+          "op": "create_link",
+          "link": "authorisedBy",
+          "object": "Flight/FLT-DEMO-0008",
+          "target": "FlightAuthorisation/AUTH-FLT-DEMO-0008",
+          "changed": true
+        }
+      ],
+      "parameters": {
+        "flightId": "FLT-DEMO-0008",
+        "authorisationId": "AUTH-FLT-DEMO-0008"
+      },
+      "writebacks": 0
+    },
+    "entry_hash": "77ecd15b221db4cf4b016ff63f55826ab04ffbdf4fda9233c91bbdf25bea048c",
+    "redacted": false,
+    "prev_hash": "a4175e1c04c00d0a89efb344e322843350fd58bb579b1a5cd7d267473acace40"
+  },
+  {
+    "id": "01a22d8e-76a0-7d13-9c49-0c2cb48ba364",
+    "tenant_id": "00000000-0000-0000-0000-000000000001",
+    "seq": 13700,
+    "occurred_at": "2026-11-30T17:44:00.929007Z",
+    "actor_type": "user",
+    "actor_id": "a34fa24e-dba3-4d9c-aa34-647c003b5c49",
+    "on_behalf_of": null,
+    "event_type": "action.executed",
+    "resource_type": "action_execution",
+    "resource_id": "01a22d8e-7699-7b2a-91cd-79be16375519",
+    "outcome": "success",
+    "policy_decision_id": "b29dce57-98ef-4bf8-b4e8-a0d06bc83db2",
+    "trace_id": null,
+    "details": {
+      "action": "authoriseFlight",
+      "policy": {
+        "path": "s2/compliance/authorise",
+        "input": "802144fd902559f1f643391d82064c039372bdc82a15288ebd5d07c59a2cc6d8"
+      },
+      "changes": [
+        {
+          "op": "modify_object",
+          "after": {
+            "status": "AUTHORISED",
+            "statusNote": "Every rule in the active regulatory profile held when authorised."
+          },
+          "before": {
+            "status": "PLANNED",
+            "statusNote": null
+          },
+          "object": "Flight/FLT-DEMO-0008"
+        }
+      ],
+      "parameters": {
+        "droneId": "DRN-0002",
+        "pilotId": "PLT-DEMO-1",
+        "flightId": "FLT-DEMO-0008",
+        "authorisationId": "AUTH-FLT-DEMO-0008"
+      },
+      "writebacks": 0
+    },
+    "entry_hash": "09d2c8e2e2f64b655cb77ed17f2a94e31287f0471646364242c5079e36703206",
+    "redacted": false,
+    "prev_hash": "77ecd15b221db4cf4b016ff63f55826ab04ffbdf4fda9233c91bbdf25bea048c"
+  },
+  {
+    "id": "01a22d8e-8dd9-7900-aa5a-4631d6c6f57f",
+    "tenant_id": "00000000-0000-0000-0000-000000000001",
+    "seq": 13701,
+    "occurred_at": "2026-11-30T17:44:06.873635Z",
+    "actor_type": "user",
+    "actor_id": "a34fa24e-dba3-4d9c-aa34-647c003b5c49",
+    "on_behalf_of": null,
+    "event_type": "action.denied",
+    "resource_type": "action_type",
+    "resource_id": "authoriseFlight",
+    "outcome": "denied",
+    "policy_decision_id": "1ec6ad73-48d5-4aeb-888c-1878f245c06e",
+    "trace_id": null,
+    "details": {
+      "stage": "request",
+      "policy": {
+        "path": "s2/compliance/authorise",
+        "input": "db7f441b1d02ede0e9e0d6c3939d0dfbf0ec6075e09a168ee72913193ce71248"
+      },
+      "reasons": [
+        "only a PLANNED flight can be authorised; this one is AUTHORISED"
+      ],
+      "parameters": {
+        "droneId": "DRN-0002",
+        "pilotId": "PLT-DEMO-1",
+        "flightId": "FLT-DEMO-0008",
+        "authorisationId": "AUTH-FLT-DEMO-0008"
+      }
+    },
+    "entry_hash": "482eeb27e72ad2c3d8fd4ddbebfbba82a8fcf535f519d46d01093c403e8ec519",
+    "redacted": false,
+    "prev_hash": "09d2c8e2e2f64b655cb77ed17f2a94e31287f0471646364242c5079e36703206"
+  }
+]
