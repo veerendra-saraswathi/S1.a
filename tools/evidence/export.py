@@ -31,6 +31,7 @@ import hashlib
 import io
 import json
 import sys
+import time
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -165,6 +166,12 @@ def main() -> None:
     parser.add_argument("--client-id", default="s2-cli")
     parser.add_argument("--user", default="auditor")
     parser.add_argument("--out", type=Path, default=Path("evidence"))
+    parser.add_argument(
+        "--wait-anchor",
+        type=float,
+        default=180,
+        help="seconds to wait for S2 to anchor the newest entries (0: export without waiting)",
+    )
     args = parser.parse_args()
 
     s2 = S2(args.api, args.token_url, args.client_id, args.user)
@@ -197,6 +204,7 @@ def main() -> None:
     policies = {m["id"].removeprefix("policies/"): m["raw"] for m in modules if not m["id"].endswith("_test.rego")}
     head = entries[-1]
     verified = s2.get("/v1/audit/verify").json()
+    anchor, proofs = anchor_and_proofs(s2, max(e["seq"] for e in bundle_entries), [e["seq"] for e in bundle_entries], args.wait_anchor)
 
     files: dict[str, bytes] = {
         "record/flight.json": json.dumps({"flight": flight, "links": linked}, indent=2, ensure_ascii=False).encode(),
@@ -205,6 +213,13 @@ def main() -> None:
     files |= {f"policy-inputs/{d}.json": b for d, b in inputs.items()}
     files |= {f"policies/{name}": raw.encode() for name, raw in policies.items()}
     files["README.md"] = readme(args.flight, flight, bundle_entries).encode()
+    if anchor is not None:
+        # The anchor exactly as written to the locked bucket, where it was written, and
+        # each entry's inclusion proof against it.
+        files["anchor/anchor.json"] = anchor["body"].encode()
+        store = {k: anchor[k] for k in ("store_bucket", "store_key", "store_version", "retain_until", "anchored_at")}
+        files["anchor/store.json"] = json.dumps(store, indent=2).encode()
+        files["anchor/proofs.json"] = json.dumps(proofs, indent=2).encode()
 
     manifest = {
         "format": FORMAT,
@@ -217,6 +232,7 @@ def main() -> None:
             "head_hash": head["entry_hash"],
             "verified_by_source": verified["verified"],
             "entries_checked_by_source": verified["entries"],
+            "anchor": {"tree_size": anchor["tree_size"], "root": anchor["root"]} if anchor else None,
         },
         "files": {path: hashlib.sha256(body).hexdigest() for path, body in sorted(files.items())},
     }
@@ -235,9 +251,37 @@ def main() -> None:
     decisions = [e for e in bundle_entries if e.get("details", {}).get("policy")]
     print(f"{path}: {len(bundle_entries)} audit entries, {len(decisions)} of them decisions with kept inputs,")
     print(f"  {len(inputs)} policy inputs, {len(policies)} policy modules, chain head seq {head['seq']}")
-    print(f"  manifest sha256 {hashlib.sha256(manifest_bytes).hexdigest()} (record it somewhere S2 does not control)")
+    if anchor:
+        print(f"  anchored: every entry proven in the tree of {anchor['tree_size']} anchored at {anchor['store_key']}")
+    else:
+        print("  NOT anchored: no anchor covers these entries yet; the verifier cannot place them in the chain")
+    print(f"  manifest sha256 {hashlib.sha256(manifest_bytes).hexdigest()}")
     if len(decisions) < sum(1 for e in bundle_entries if e["event_type"] in DECISIONS - {"action.rejected"}):
         print("  some decisions predate S2 keeping policy inputs; the verifier says which and cannot re-run them")
+
+
+def anchor_and_proofs(
+    s2: S2, newest: int, seqs: list[int], wait_s: float
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """The newest anchor covering every bundled entry, and each entry's proof in its tree.
+
+    S2 anchors on an interval, so the newest entries may wait for the next anchor.
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        anchors = s2.get("/v1/audit/anchors", limit=1).json()
+        if anchors and anchors[0]["tree_size"] >= newest:
+            anchor = anchors[0]
+            break
+        if time.monotonic() >= deadline:
+            print(f"  no anchor covers seq {newest} yet", file=sys.stderr)
+            return None, None
+        print(f"  waiting for S2 to anchor seq {newest}…", file=sys.stderr)
+        time.sleep(10)
+    proofs = s2.get("/v1/audit/proofs", tree_size=anchor["tree_size"], seq=sorted(set(seqs))).json()
+    if proofs["root"] != anchor["root"]:
+        sys.exit(f"S2's tree of {anchor['tree_size']} no longer has the root it anchored: the chain has changed")
+    return anchor, proofs
 
 
 def readme(key: str, flight: dict[str, Any], entries: list[dict[str, Any]]) -> str:
@@ -264,6 +308,7 @@ def readme(key: str, flight: dict[str, Any], entries: list[dict[str, Any]]) -> s
         "## Contents",
         "",
         "- `manifest.json`: the SHA-256 of every other file, and the chain head at export",
+        "- `anchor/`: the chain's anchor as written to a write-once bucket, where, and each entry's proof",
         "- `audit/entries.json`: the audit entries, unredacted, each re-hashable",
         "- `policy-inputs/<sha256>.json`: what each decision was asked, byte for byte",
         "- `policies/`: the Rego the policy engine served at export",

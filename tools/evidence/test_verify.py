@@ -213,3 +213,100 @@ def test_inputs_must_be_present_and_be_what_was_cited(files: dict[str, bytes]) -
 )
 def test_reads_a_decision_as_s2_does(body: dict[str, Any], expected: tuple[bool, list[str]]) -> None:
     assert verify.outcome(body) == expected
+
+
+# --------------------------------------------------------------------------- #
+# The anchor: each entry proven in the tree whose root was written to the locked bucket
+# --------------------------------------------------------------------------- #
+
+
+def _mth(leaves: list[bytes]) -> bytes:
+    if len(leaves) == 1:
+        return leaves[0]
+    k = 1
+    while k * 2 < len(leaves):
+        k *= 2
+    return verify.node_hash(_mth(leaves[:k]), _mth(leaves[k:]))
+
+
+def _path(index: int, leaves: list[bytes]) -> list[bytes]:
+    if len(leaves) == 1:
+        return []
+    k = 1
+    while k * 2 < len(leaves):
+        k *= 2
+    if index < k:
+        return [*_path(index, leaves[:k]), _mth(leaves[k:])]
+    return [*_path(index - k, leaves[k:]), _mth(leaves[:k])]
+
+
+def _anchored(files: dict[str, bytes], size: int | None = None) -> dict[str, bytes]:
+    """The bundle's files plus an anchor over its chain (of `size` entries) and the proofs."""
+    entries = json.loads(files["audit/entries.json"])
+    size = size or len(entries)
+    leaves = [verify.leaf_hash(bytes.fromhex(e["entry_hash"])) for e in entries[:size]]
+    anchor = {
+        "format": "s2-audit-anchor/1",
+        "tenant_id": entries[0]["tenant_id"],
+        "tree_size": size,
+        "root": _mth(leaves).hex(),
+        "head_hash": entries[size - 1]["entry_hash"],
+        "anchored_at": "2026-11-30T12:01:00Z",
+    }
+    proofs = [
+        {"seq": e["seq"], "entry_hash": e["entry_hash"], "path": [p.hex() for p in _path(e["seq"] - 1, leaves)]}
+        for e in entries[:size]
+    ]
+    return {
+        **files,
+        "anchor/anchor.json": json.dumps(anchor, sort_keys=True, separators=(",", ":")).encode(),
+        "anchor/proofs.json": json.dumps({"tree_size": size, "root": anchor["root"], "proofs": proofs}).encode(),
+    }
+
+
+def _anchor_check(files: dict[str, bytes], copy: bytes | None = None) -> tuple[tuple[int, int] | None, verify.Report]:
+    z = _bundle(files)
+    report = verify.Report()
+    result = verify.check_anchor(z, json.loads(z.read("audit/entries.json")), report, copy)
+    return result, report
+
+
+def test_every_entry_proves_against_the_anchor(files: dict[str, bytes]) -> None:
+    anchored = _anchored(files)
+    result, report = _anchor_check(anchored, copy=anchored["anchor/anchor.json"])
+    assert result == (3, 3) and report.failures == []
+
+
+def test_the_anchor_must_be_the_buckets(files: dict[str, bytes]) -> None:
+    anchored = _anchored(files)
+    _, report = _anchor_check(anchored, copy=anchored["anchor/anchor.json"].replace(b'"tree_size":3', b'"tree_size":4'))
+    assert report.failures == ["the bundle's anchor differs from the copy fetched from the bucket"]
+
+
+def test_a_forged_proof_or_entry_fails(files: dict[str, bytes]) -> None:
+    anchored = _anchored(files)
+    proofs = json.loads(anchored["anchor/proofs.json"])
+    proofs["proofs"][1]["path"][0] = "00" * 32
+    _, report = _anchor_check({**anchored, "anchor/proofs.json": json.dumps(proofs).encode()})
+    assert report.failures == ["seq 2: its inclusion proof does not reach the anchored root"]
+
+    # An entry swapped for another, re-hashed so it checks on its own: no longer in the tree.
+    entries = json.loads(files["audit/entries.json"])
+    forged = {**files}
+    entries[0]["actor_id"] = "someone-else"
+    entries[0]["entry_hash"] = verify.entry_hash(entries[0])
+    forged["audit/entries.json"] = json.dumps(entries).encode()
+    honest = _anchored(files)
+    _, report = _anchor_check({**forged, "anchor/anchor.json": honest["anchor/anchor.json"], "anchor/proofs.json": honest["anchor/proofs.json"]})
+    assert report.failures == ["seq 1: its proof is for another entry hash"]
+
+
+def test_entries_newer_than_the_anchor_are_not_proven(files: dict[str, bytes]) -> None:
+    result, report = _anchor_check(_anchored(files, size=2))
+    assert result == (2, 2) and report.failures == []
+    assert any("seq 3 is newer than the anchor" in n for n in report.notes)
+
+
+def test_no_anchor_is_said_not_assumed(files: dict[str, bytes]) -> None:
+    result, report = _anchor_check(files)
+    assert result is None and any("No anchor" in n for n in report.notes)

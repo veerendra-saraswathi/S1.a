@@ -124,9 +124,10 @@ evidence:  ## export a flight's evidence bundle into evidence/, as the auditor: 
 	@test -n "$(FLIGHT)" || { echo "set FLIGHT, e.g. make evidence FLIGHT=FLT-DEMO-0008"; exit 1; }
 	uv run tools/evidence/export.py $(FLIGHT)
 
-verify-evidence:  ## verify an evidence bundle offline (opa or Docker): make verify-evidence BUNDLE=evidence/....zip
+verify-evidence:  ## fetch the bundle's anchor from the locked bucket, then verify the bundle (opa or Docker): BUNDLE=evidence/....zip
 	@test -n "$(BUNDLE)" || { echo "set BUNDLE, e.g. make verify-evidence BUNDLE=evidence/FLT-DEMO-0008-....zip"; exit 1; }
-	uv run tools/evidence/verify.py $(BUNDLE)
+	uv run tools/evidence/fetch_anchor.py $(BUNDLE)
+	uv run tools/evidence/verify.py $(BUNDLE) --anchor-copy $(basename $(BUNDLE)).anchor.json
 
 test-evidence:  ## the verifier's tests: re-hashing, tampering, and a real bundle's entries
 	uv run --quiet --with pytest pytest -q tools/evidence

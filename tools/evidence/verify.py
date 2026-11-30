@@ -16,11 +16,15 @@ Docker (openpolicyagent/opa). It checks, and fails on, any of:
 3. two consecutive entries (seq n, n+1) that do not link;
 4. a decision citing a policy input the bundle lacks, or whose bytes do not hash to the
    digest the entry cites;
-5. a decision that the bundle's policies, re-run on its kept input, decide differently.
+5. a decision that the bundle's policies, re-run on its kept input, decide differently;
+6. with an anchor in the bundle: an entry it covers without a valid Merkle inclusion proof
+   against the anchor's root, or an anchor for another tenant; and with `--anchor-copy`
+   (the anchor fetched from the locked bucket independently, `fetch_anchor.py`), an anchor
+   that differs from that copy.
 
-It says what it cannot prove: that the entries belong to S2's chain (they are linked only
-where consecutive, and the chain is not anchored outside S2), that the policies are those
-served at decision time, and that `record/flight.json` (the state at export) is current.
+It says what it cannot prove: without `--anchor-copy`, that the bundle's anchor is the one
+in the bucket; that the policies are those served at decision time; and that
+`record/flight.json` (the state at export) is current.
 """
 
 from __future__ import annotations
@@ -107,6 +111,39 @@ def entry_hash(entry: dict[str, Any]) -> str:
     moment = datetime.fromisoformat(entry["occurred_at"]).astimezone(UTC)
     fields["occurred_at"] = moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     return hashlib.sha256(bytes.fromhex(entry["prev_hash"]) + jsonb_text(fields).encode()).hexdigest()
+
+
+# --------------------------------------------------------------------------- #
+# Merkle inclusion (RFC 6962 / 9162). A copy of S2's packages/s2-common/src/s2_common/merkle.py.
+# --------------------------------------------------------------------------- #
+
+
+def leaf_hash(entry_hash: bytes) -> bytes:
+    return hashlib.sha256(b"\x00" + entry_hash).digest()
+
+
+def node_hash(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(b"\x01" + left + right).digest()
+
+
+def verify_inclusion(index: int, size: int, leaf: bytes, path: list[bytes], expected_root: bytes) -> bool:
+    if not 0 <= index < size:
+        return False
+    fn, sn, r = index, size - 1, leaf
+    for p in path:
+        if sn == 0:
+            return False
+        if fn % 2 == 1 or fn == sn:
+            r = node_hash(p, r)
+            if fn % 2 == 0:
+                while fn % 2 == 0 and fn != 0:
+                    fn >>= 1
+                    sn >>= 1
+        else:
+            r = node_hash(r, p)
+        fn >>= 1
+        sn >>= 1
+    return sn == 0 and r == expected_root
 
 
 # --------------------------------------------------------------------------- #
@@ -254,6 +291,46 @@ def check_inputs(z: zipfile.ZipFile, entries: list[dict[str, Any]], report: Repo
     return inputs
 
 
+def check_anchor(
+    z: zipfile.ZipFile, entries: list[dict[str, Any]], report: Report, copy: bytes | None
+) -> tuple[int, int] | None:
+    """Each covered entry proven in the anchored tree. Returns (tree size, entries proven)."""
+    if "anchor/anchor.json" not in z.namelist():
+        report.note("No anchor in the bundle: nothing places these entries in S2's chain.")
+        return None
+    body = z.read("anchor/anchor.json")
+    anchor = json.loads(body)
+    proofs = {p["seq"]: p for p in json.loads(z.read("anchor/proofs.json"))["proofs"]}
+    size, tree_root = anchor["tree_size"], bytes.fromhex(anchor["root"])
+    if copy is not None and copy != body:
+        report.fail("the bundle's anchor differs from the copy fetched from the bucket")
+    proven = 0
+    for entry in entries:
+        seq = entry["seq"]
+        if entry.get("tenant_id") != anchor["tenant_id"]:
+            report.fail(f"seq {seq}: the anchor is for another tenant")
+            continue
+        if seq > size:
+            report.note(f"seq {seq} is newer than the anchor (tree of {size}): not proven in the chain")
+            continue
+        proof = proofs.get(seq)
+        if proof is None:
+            report.fail(f"seq {seq}: no inclusion proof against the anchor")
+            continue
+        if proof["entry_hash"] != entry["entry_hash"]:
+            report.fail(f"seq {seq}: its proof is for another entry hash")
+            continue
+        path = [bytes.fromhex(h) for h in proof["path"]]
+        if not verify_inclusion(seq - 1, size, leaf_hash(bytes.fromhex(entry["entry_hash"])), path, tree_root):
+            report.fail(f"seq {seq}: its inclusion proof does not reach the anchored root")
+            continue
+        if seq == size and entry["entry_hash"] != anchor["head_hash"]:
+            report.fail(f"seq {seq}: is the anchor's head, but its hash is not the anchor's head_hash")
+            continue
+        proven += 1
+    return size, proven
+
+
 def rerun(z: zipfile.ZipFile, entries: list[dict[str, Any]], inputs: dict[str, bytes], report: Report) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -290,6 +367,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--no-rerun", action="store_true", help="skip re-running decisions (no opa or Docker)")
+    parser.add_argument(
+        "--anchor-copy",
+        type=Path,
+        help="the anchor as fetched from the locked bucket (tools/evidence/fetch_anchor.py), to compare",
+    )
     args = parser.parse_args()
 
     report = Report()
@@ -298,6 +380,8 @@ def main() -> None:
         entries = sorted(json.loads(z.read("audit/entries.json")), key=lambda e: e["seq"])
         links = check_entries(entries, report)
         inputs = check_inputs(z, entries, report)
+        copy = args.anchor_copy.read_bytes() if args.anchor_copy else None
+        anchored = check_anchor(z, entries, report, copy)
         decisions = [e for e in entries if policy_of(e)]
         legacy = [
             e["seq"]
@@ -310,6 +394,10 @@ def main() -> None:
     print(f"{args.bundle}: flight {flight}, exported {manifest.get('exported_at')} by {manifest.get('exported_by')}")
     print(f"  files            {len(manifest.get('files', {}))} listed, digests checked")
     print(f"  audit entries    {len(entries)} re-hashed; {links} consecutive links checked")
+    if anchored:
+        size, proven = anchored
+        against = "the bucket's copy" if args.anchor_copy else "the bundle's copy (not compared with the bucket)"
+        print(f"  anchor           {proven} of {len(entries)} entries proven in the tree of {size}, against {against}")
     print(f"  policy inputs    {len(inputs)} present and matching their digests")
     if args.no_rerun:
         print(f"  decisions        {len(decisions)} cite kept inputs; not re-run (--no-rerun)")
@@ -321,11 +409,11 @@ def main() -> None:
         d = e.get("details") or {}
         if (d.get("parameters") or {}).get("flightId") == flight and e["event_type"] in {"action.executed", "action.denied"}:
             print(f"    seq {e['seq']:>6} {e['event_type']:<16} {d.get('action') or e['resource_id']}")
-    chain = manifest.get("chain", {})
-    report.note(
-        "Not proven offline: that these entries are in S2's chain (linked only where consecutive; the chain is"
-        f" not anchored outside S2). Compare with S2's /v1/audit, or a recorded head (seq {chain.get('head_seq')})."
-    )
+    if anchored and not args.anchor_copy:
+        report.note(
+            "The anchor was not compared with the locked bucket's copy: fetch it with"
+            " tools/evidence/fetch_anchor.py and pass --anchor-copy to close that."
+        )
     report.note("Not proven: that the bundle's policies are the ones served when each decision was made.")
     report.note("record/flight.json is the state at export, for reading; nothing above relies on it.")
 
