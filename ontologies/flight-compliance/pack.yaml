@@ -21,7 +21,7 @@
 #   make apply-compliance
 
 name: flight-compliance
-version: 0.4.0
+version: 0.5.0
 description: Registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
 requires: [core-fleet, drone-engineering]
 
@@ -809,3 +809,44 @@ action_types:
       flight:
         object_type: Flight
         key: "{{ params.flightId }}"
+
+# Work queues for the Workshop's Triage view (C3). A date compares with today + N days,
+# resolved each time the queue is read. Lapsed certificates are not queued: renewing one
+# leaves the old record lapsed for good. The aircraft's compliance page shows them, and
+# the pre-flight gate refuses any flight that needs one.
+triage_rules:
+  - api_name: insuranceExpiringSoon
+    display_name: Insurance expiring within 30 days
+    description: Third-party cover that lapses within 30 days. Renew it before the aircraft's next flight falls outside it.
+    object_type: InsurancePolicy
+    severity: high
+    when:
+      - {property: validUntil, op: ge, value: {days_from_now: 0}}
+      - {property: validUntil, op: lt, value: {days_from_now: 30}}
+
+  - api_name: typeCertificatesExpiringSoon
+    display_name: Type certificates expiring within 30 days
+    description: A model's type certificate that lapses within 30 days. Every aircraft of the model needs it to fly.
+    object_type: TypeCertificate
+    severity: high
+    when:
+      - {property: validUntil, op: ge, value: {days_from_now: 0}}
+      - {property: validUntil, op: lt, value: {days_from_now: 30}}
+
+  - api_name: pilotCertificatesExpiringSoon
+    display_name: Pilot certificates expiring within 30 days
+    description: A remote pilot certificate that lapses within 30 days. Its holder cannot be authorised to fly after that.
+    object_type: PilotCertificate
+    severity: medium
+    when:
+      - {property: validUntil, op: ge, value: {days_from_now: 0}}
+      - {property: validUntil, op: lt, value: {days_from_now: 30}}
+
+  - api_name: flightsToClose
+    display_name: Flights to close
+    description: Authorised flights whose window has ended. Close each from its telemetry (make close-flight FLIGHT=...).
+    object_type: Flight
+    severity: medium
+    when:
+      - {property: status, op: eq, value: AUTHORISED}
+      - {property: plannedEnd, op: lt, value: {days_from_now: 0}}
