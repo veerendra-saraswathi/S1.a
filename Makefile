@@ -12,6 +12,8 @@
 #   make can-run     the same bench, live, published to the S2 broker
 #   make run         publish telemetry to the S2 broker
 #   make seed        apply the ontology pack and load the worked example
+#   make test-compliance  the regulatory profile's rule tests (opa, or Docker)
+#   make apply-compliance apply the flight-compliance pack to S2 (after make seed)
 #   make gate        walk a build through the gate, from record to bench pass
 #   make bench       end-to-end latency per hop at increasing load (needs S2 up)
 #   make soak        one load for an hour, judged a minute at a time (DRONES=100 MINUTES=60)
@@ -29,7 +31,10 @@ CAN_SIM     := tools/can-sim/sim.py
 CONNECTORS  := connectors
 SEED        := tools/seed-chain/seed.py
 POLICY      := policies/s2/actions/build_gate.rego
+COMPLIANCE  := policies/s2/compliance
 CONTRACT    := contracts/telemetry/v1
+# The OPA S2 serves, so the profile is tested on the version that will run it.
+OPA_IMAGE   ?= openpolicyagent/opa:1.20.2
 
 # An S2 checkout, for the policy S2's OPA has to serve. Override: make seed S2_DIR=~/src/S2
 S2_DIR ?= ../S2
@@ -65,7 +70,7 @@ REPORT   ?= $(CONNECTORS)/examples/TR-HILS-0058.json
 RECORD   ?= $(CONNECTORS)/examples/BLD-FC-2026.11.4.json
 
 .DEFAULT_GOAL := help
-.PHONY: help soak test test-gateway test-gateway-linux test-connectors check-contract test-policy install-policy build build-can run run-dry \
+.PHONY: help soak test test-gateway test-gateway-linux test-connectors check-contract test-policy test-compliance install-policy apply-compliance build build-can run run-dry \
         sim sitl-image sitl sitl-gw sitl-fly sitl-stop sitl-fleet sitl-fleet-gw sitl-fleet-fly sitl-fleet-stop pipeline pipeline-dry can-dry can-run can-golden bench bench-go seed seed-dry submit-bench submit-bench-dry submit-build submit-build-dry gate \
         golden lint fmt clean
 
@@ -96,9 +101,18 @@ test-policy:  ## the build gate's policy tests (needs opa and an S2 checkout)
 	@test -d $(S2_DIR)/policies || { echo "no S2 checkout at $(S2_DIR); set S2_DIR"; exit 1; }
 	opa test $(S2_DIR)/policies/s2/actions/common.rego policies
 
-install-policy:  ## copy the build gate's policy into the S2 checkout, where S2's OPA serves it
+test-compliance:  ## the regulatory profile's rule tests: a pass and a fail for every rule (opa, or Docker)
+	@if command -v opa >/dev/null; then opa test -v $(COMPLIANCE); \
+	else docker run --rm -v $(CURDIR)/$(COMPLIANCE):/profile:ro $(OPA_IMAGE) test -v /profile; fi
+
+apply-compliance:  ## apply the flight-compliance pack to a running S2 (after make seed)
+	uv run tools/apply-pack/apply.py ontologies/flight-compliance/pack.yaml
+
+install-policy:  ## copy the build gate's policy and the regulatory profile into the S2 checkout, where S2's OPA serves them
 	@test -d $(S2_DIR)/policies/s2/actions || { echo "no S2 checkout at $(S2_DIR); set S2_DIR"; exit 1; }
 	cp $(POLICY) $(S2_DIR)/policies/s2/actions/
+	mkdir -p $(S2_DIR)/policies/s2/compliance
+	cp $(COMPLIANCE)/india.rego $(COMPLIANCE)/profile.rego $(S2_DIR)/policies/s2/compliance/
 	@echo "installed. S2's OPA reloads on save; if a gate request is denied with no reason, docker restart s2-opa"
 
 build:  ## compile the MAVLink gateway to bin/mavlink-gateway

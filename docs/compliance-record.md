@@ -38,17 +38,19 @@ flowchart LR
     TC[TypeCertificate] -- certifies --> D[CommercialDrone]
     REG[AircraftRegistration] -- registers --> D
     INS[InsurancePolicy] -- covers --> D
-    PC[PilotCertificate] -- held by --> P[RemotePilot]
-    FA[FlightAuthorisation] -- permits --> F[Flight]
-    D -- flew --> F
-    P -- piloted --> F
-    B[SoftwareBuild] -- ran on --> F
-    M[InspectionMission] -- flown as --> F
-    F -- raised --> O[Occurrence]
+    PC[PilotCertificate] -- heldBy --> P[RemotePilot]
+    F[Flight] -- flownBy --> D
+    F -- pilotedBy --> P
+    F -- authorisedBy --> FA[FlightAuthorisation]
+    F -- flewBuild --> B[SoftwareBuild]
+    F -- flownFor --> M[InspectionMission]
+    O[Occurrence] -- occurredOn --> F
     MR[MaintenanceRecord] -- maintains --> D
-    WO[WorkOrder] -- recorded as --> MR
+    MR -- recordsWork --> WO[WorkOrder]
     O -. may open .-> WO
 ```
+
+Link names are the pack's (`ontologies/flight-compliance/pack.yaml`); each has a reverse name for reading the other way, such as a drone's `flights` or a pilot's `pilotCertificates`.
 
 | Object type | What it records | Key properties |
 |---|---|---|
@@ -77,16 +79,23 @@ Every change goes through a governed action, with the same rules S2 applies ever
 | `reportOccurrence`, `recordOccurrenceReported` | anyone / compliance officer | none / none |
 | `recordMaintenance` | maintenance | none; it closes the `WorkOrder` it names |
 
+C0 ships the actions that build the record: `recordRegistration`, `recordTypeCertificate`, `certifyAircraft`, `registerPilot`, `recordPilotCertificate`, `recordInsurance`, `coverAircraft`, `requestFlightAuthorisation`, `recordPermissionGranted` and `recordMaintenance`. Every action that enters a certificate, registration, policy or granted permission needs a second person. The `Flight` and `Occurrence` actions (`authoriseFlight`, `closeFlight`, `reportOccurrence`) come with C1 and C2.
+
+Reading `pii`-marked fields needs a `marking:pii` role. No dev-realm user holds it yet, so in the dev stack a pilot reads back without a name. Granting it to a compliance-officer role is a step for C1.
 ## The regulatory profile
 
 ```
-policies/compliance/
-  profile.rego            the gate: allow only when every rule in the active profile holds
-  india/
-    rules.rego            one rule per requirement, each returning its reason when unmet
-    rules.json            per rule: id, what it requires, source, effective date, reviewed on, reviewed by, CONFIRMED or TO_CONFIRM
-    rules_test.rego       a passing and a failing case for every rule
+policies/s2/compliance/
+  profile.rego            the active profile (India); allowed only when it finds no violation
+  india.rego              one rule per requirement, each naming itself and its reason when unmet,
+                          and `catalogue`: per rule, what it requires, its stricter reading, sources,
+                          CONFIRMED or TO_CONFIRM, reviewed on, reviewed by
+  india_test.rego         a passing and a failing case for every rule; no regulatory rule may claim CONFIRMED
 ```
+
+The catalogue lives in the Rego beside the rules, not in a separate JSON file, so a rule and its source change in one reviewed commit and the tests can hold them to each other. `make test-compliance` runs the tests, using S2's pinned OPA image when `opa` is not installed, and CI runs them on every push. `make install-policy` copies the profile into an S2 checkout.
+
+Every rule fails closed: a missing field or an unparseable date refuses the flight, and an empty case is refused by all seven rules. A rule's reason text must not read a field the case may lack: an undefined value there makes the whole violation undefined, and the rule would pass silently. The tests cover that.
 
 The rules are kept out of the ontology for three reasons:
 
@@ -128,7 +137,7 @@ Before the first rule is marked `CONFIRMED`, a person qualified in Indian aviati
 
 | | Delivers | Done when |
 |---|---|---|
-| C0 | The `flight-compliance` pack and the India profile skeleton, every rule `TO_CONFIRM` with its source | The pack applies to a live S2, and `make policy-test` runs a passing and a failing case for every rule |
+| C0 | The `flight-compliance` pack and the India profile, every regulatory rule `TO_CONFIRM` with its source | Done 2026-11-30. `make apply-compliance` applies the pack to a live S2 (31 definitions, unchanged on a second apply), and `make test-compliance` passes 43 tests, a passing and a failing case for every rule. S2's OPA serves the profile and refuses an empty case under all seven rules |
 | C1 | `authoriseFlight` behind the profile | A seeded flight is refused with each unmet rule named, then allowed once the record is complete; both decisions are in the audit chain |
 | C2 | `closeFlight` from telemetry | A SITL sortie closes into a `Flight` with its track. A sortie flown above its ceiling raises an `Occurrence` |
 | C3 | Workshop views and triage rules | An aircraft's compliance page shows what is valid and what expires next. A triage queue lists insurance and certificates expiring within 30 days |

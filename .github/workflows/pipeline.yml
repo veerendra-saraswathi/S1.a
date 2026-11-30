@@ -44,6 +44,13 @@ jobs:
           make check-contract S2_DIR=.s2
           make test-connectors
 
+      # The pre-flight rules: every rule fires on its failing case, the complete case
+      # passes, and no regulatory rule claims to be confirmed. Runs S2's pinned OPA.
+      - name: Compliance profile tests
+        run: |
+          make test-compliance
+          uv run tools/apply-pack/apply.py ontologies/flight-compliance/pack.yaml --dry-run
+
       - name: Build, test, fly SITL, write the record
         run: uv run tools/pipeline/pipeline.py --sitl dry
 

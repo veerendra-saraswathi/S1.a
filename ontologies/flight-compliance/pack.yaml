@@ -1,0 +1,532 @@
+# Flight compliance ontology: the record that shows each flight was legal.
+#
+#   AircraftRegistration, TypeCertificate, InsurancePolicy -> CommercialDrone <- Flight
+#   PilotCertificate -> RemotePilot <- Flight -> FlightAuthorisation, SoftwareBuild
+#
+# It joins the operational record (who flew what, where, under which permission) to the
+# engineering record in drone-engineering (which build flew, and how it was cleared).
+# The regulations themselves are not here: they live in a regulatory profile,
+# policies/s2/compliance/, so a rule can change without an ontology migration and one
+# record serves every country. Design: docs/compliance-record.md.
+#
+# This is C0: the record and the actions that enter it. The pre-flight gate
+# (authoriseFlight) is C1, and closing a flight from telemetry is C2.
+#
+# Apply it to a running S2 engine (needs core-fleet and drone-engineering first):
+#   make apply-compliance
+
+name: flight-compliance
+version: 0.1.0
+description: Registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
+requires: [core-fleet, drone-engineering]
+
+object_types:
+  - api_name: AircraftRegistration
+    display_name: Aircraft registration
+    description: An aircraft's registration with the civil aviation authority, and its unique identification number.
+    ui: {icon: id-card, color: "#0F6E56"}
+    properties:
+      - {api_name: registrationId, display_name: Registration ID, data_type: string, is_primary_key: true}
+      - {api_name: uin, display_name: UIN, data_type: string, is_title: true, is_required: true}
+      - api_name: category
+        display_name: Category
+        description: The weight category the aircraft is registered in.
+        data_type: string
+        is_required: true
+        constraints: {enum: [NANO, MICRO, SMALL, MEDIUM, LARGE]}
+      - api_name: status
+        display_name: Status
+        data_type: string
+        is_required: true
+        constraints: {enum: [ACTIVE, SUSPENDED, DEREGISTERED]}
+      - {api_name: issuedOn, display_name: Issued on, data_type: date}
+      - {api_name: document, display_name: Certificate of registration, data_type: media_ref}
+
+  - api_name: TypeCertificate
+    display_name: Type certificate
+    description: Certification that a drone model meets the authority's requirements.
+    ui: {icon: badge-check, color: "#0F6E56"}
+    properties:
+      - {api_name: certificateNo, display_name: Certificate number, data_type: string, is_primary_key: true}
+      - {api_name: model, display_name: Model, data_type: string, is_title: true, is_required: true}
+      - {api_name: issuedBy, display_name: Issued by, data_type: string}
+      - {api_name: validUntil, display_name: Valid until, data_type: date, is_required: true}
+      - {api_name: document, display_name: Certificate, data_type: media_ref}
+
+  - api_name: RemotePilot
+    display_name: Remote pilot
+    description: A person who flies for the company. Their identity is personal data.
+    ui: {icon: user, color: "#3C3489"}
+    properties:
+      - {api_name: pilotId, display_name: Pilot ID, data_type: string, is_primary_key: true}
+      - {api_name: name, display_name: Name, data_type: string, is_title: true, is_required: true, markings: [pii]}
+      - api_name: status
+        display_name: Status
+        data_type: string
+        is_required: true
+        constraints: {enum: [ACTIVE, INACTIVE]}
+
+  - api_name: PilotCertificate
+    display_name: Remote pilot certificate
+    description: A remote pilot certificate, issued after training at an authorised organisation.
+    ui: {icon: award, color: "#3C3489"}
+    properties:
+      - {api_name: pilotCertificateId, display_name: Record ID, data_type: string, is_primary_key: true}
+      - {api_name: certificateNo, display_name: Certificate number, data_type: string, is_required: true, markings: [pii]}
+      - api_name: categories
+        display_name: Categories
+        description: The aircraft categories the certificate covers.
+        data_type: string
+        is_array: true
+        is_required: true
+        constraints: {enum: [NANO, MICRO, SMALL, MEDIUM, LARGE]}
+      - {api_name: issuedBy, display_name: Issued by (training organisation), data_type: string}
+      - {api_name: validUntil, display_name: Valid until, data_type: date, is_required: true}
+      - {api_name: document, display_name: Certificate, data_type: media_ref, markings: [pii]}
+
+  - api_name: InsurancePolicy
+    display_name: Insurance policy
+    description: Third-party liability cover for one or more aircraft.
+    ui: {icon: shield, color: "#854F0B"}
+    properties:
+      - {api_name: policyNo, display_name: Policy number, data_type: string, is_primary_key: true}
+      - {api_name: insurer, display_name: Insurer, data_type: string, is_title: true, is_required: true}
+      - {api_name: coverAmount, display_name: Cover, data_type: decimal, unit: INR}
+      - {api_name: validFrom, display_name: Valid from, data_type: date, is_required: true}
+      - {api_name: validUntil, display_name: Valid until, data_type: date, is_required: true}
+      - {api_name: document, display_name: Policy document, data_type: media_ref}
+
+  - api_name: FlightAuthorisation
+    display_name: Flight authorisation
+    description: Permission to fly in an area for a time window, as granted on the official portal.
+    ui: {icon: map-pin-check, color: "#A32D2D"}
+    properties:
+      - {api_name: authorisationId, display_name: Authorisation ID, data_type: string, is_primary_key: true}
+      - api_name: zone
+        display_name: Airspace zone
+        data_type: string
+        is_required: true
+        constraints: {enum: [GREEN, YELLOW, RED]}
+      - api_name: status
+        display_name: Status
+        data_type: string
+        is_required: true
+        constraints: {enum: [REQUESTED, GRANTED, REFUSED, EXPIRED, REVOKED]}
+      - {api_name: permissionRef, display_name: Permission reference, description: The official portal's reference for the permission., data_type: string}
+      - {api_name: area, display_name: Area, data_type: geoshape}
+      - {api_name: ceilingM, display_name: Ceiling, data_type: double, unit: m AGL}
+      - {api_name: windowStart, display_name: Window start, data_type: timestamp, is_required: true}
+      - {api_name: windowEnd, display_name: Window end, data_type: timestamp, is_required: true}
+      - {api_name: document, display_name: Permission, data_type: media_ref}
+
+  - api_name: Flight
+    display_name: Flight
+    description: One flight, from plan to landing. The pre-flight gate (C1) decides whether it may fly.
+    ui: {icon: plane-takeoff, color: "#185FA5"}
+    properties:
+      - {api_name: flightId, display_name: Flight ID, data_type: string, is_primary_key: true}
+      - {api_name: purpose, display_name: Purpose, data_type: string, is_title: true, is_required: true}
+      - {api_name: commercial, display_name: Commercial, data_type: boolean, is_required: true}
+      - api_name: status
+        display_name: Status
+        data_type: string
+        is_required: true
+        constraints: {enum: [PLANNED, AUTHORISED, REFUSED, FLOWN, CLOSED]}
+      - {api_name: plannedStart, display_name: Planned start, data_type: timestamp, is_required: true}
+      - {api_name: plannedEnd, display_name: Planned end, data_type: timestamp, is_required: true}
+      - {api_name: plannedCeilingM, display_name: Planned ceiling, data_type: double, unit: m AGL, is_required: true}
+      - {api_name: takeoffAt, display_name: Take-off, data_type: timestamp}
+      - {api_name: landedAt, display_name: Landed, data_type: timestamp}
+      - {api_name: maxAltitudeM, display_name: Highest altitude flown, data_type: double, unit: m AGL}
+      - {api_name: statusNote, display_name: Status note, data_type: string}
+
+  - api_name: MaintenanceRecord
+    display_name: Maintenance record
+    description: Work done on an aircraft, and by whom.
+    ui: {icon: wrench, color: "#5F5E5A"}
+    properties:
+      - {api_name: maintenanceId, display_name: Maintenance ID, data_type: string, is_primary_key: true}
+      - api_name: kind
+        display_name: Kind
+        data_type: string
+        is_required: true
+        constraints: {enum: [INSPECTION, REPAIR, PART_REPLACEMENT, FIRMWARE_UPDATE, CALIBRATION]}
+      - {api_name: summary, display_name: Summary, data_type: string, is_title: true, is_required: true}
+      - {api_name: doneOn, display_name: Done on, data_type: date, is_required: true}
+      - {api_name: doneBy, display_name: Done by, data_type: string, is_required: true}
+      - {api_name: flightHoursAt, display_name: Flight hours at, data_type: double, unit: h}
+
+  - api_name: Occurrence
+    display_name: Occurrence
+    description: An incident or accident during a flight, and whether it was reported to the authority.
+    ui: {icon: alert-triangle, color: "#A32D2D"}
+    properties:
+      - {api_name: occurrenceId, display_name: Occurrence ID, data_type: string, is_primary_key: true}
+      - {api_name: summary, display_name: Summary, data_type: string, is_title: true, is_required: true}
+      - api_name: severity
+        display_name: Severity
+        data_type: string
+        is_required: true
+        constraints: {enum: [OBSERVATION, INCIDENT, SERIOUS_INCIDENT, ACCIDENT]}
+      - {api_name: occurredAt, display_name: Occurred at, data_type: timestamp, is_required: true}
+      - {api_name: reportedToAuthorityOn, display_name: Reported to the authority on, data_type: date}
+
+link_types:
+  - api_name: registers
+    display_name: registers
+    reverse_api_name: registrations
+    reverse_display_name: registrations
+    source_object_type: AircraftRegistration
+    target_object_type: CommercialDrone
+    cardinality: many_to_one
+
+  - api_name: certifies
+    display_name: certifies
+    reverse_api_name: typeCertificates
+    reverse_display_name: type certificates
+    source_object_type: TypeCertificate
+    target_object_type: CommercialDrone
+    cardinality: many_to_many
+
+  - api_name: covers
+    display_name: covers
+    reverse_api_name: insurancePolicies
+    reverse_display_name: insurance policies
+    source_object_type: InsurancePolicy
+    target_object_type: CommercialDrone
+    cardinality: many_to_many
+
+  - api_name: heldBy
+    display_name: held by
+    reverse_api_name: pilotCertificates
+    reverse_display_name: pilot certificates
+    source_object_type: PilotCertificate
+    target_object_type: RemotePilot
+    cardinality: many_to_one
+
+  - api_name: flownBy
+    display_name: flown by
+    reverse_api_name: flights
+    reverse_display_name: flights
+    source_object_type: Flight
+    target_object_type: CommercialDrone
+    cardinality: many_to_one
+
+  - api_name: pilotedBy
+    display_name: piloted by
+    reverse_api_name: flightsPiloted
+    reverse_display_name: flights piloted
+    source_object_type: Flight
+    target_object_type: RemotePilot
+    cardinality: many_to_one
+
+  - api_name: flewBuild
+    display_name: flew build
+    reverse_api_name: buildFlights
+    reverse_display_name: flights
+    source_object_type: Flight
+    target_object_type: SoftwareBuild
+    cardinality: many_to_one
+
+  - api_name: flownFor
+    display_name: flown for
+    reverse_api_name: missionFlights
+    reverse_display_name: flights
+    source_object_type: Flight
+    target_object_type: InspectionMission
+    cardinality: many_to_one
+
+  - api_name: authorisedBy
+    display_name: authorised by
+    reverse_api_name: authorisedFlights
+    reverse_display_name: flights
+    source_object_type: Flight
+    target_object_type: FlightAuthorisation
+    cardinality: many_to_one
+
+  - api_name: occurredOn
+    display_name: occurred on
+    reverse_api_name: occurrences
+    reverse_display_name: occurrences
+    source_object_type: Occurrence
+    target_object_type: Flight
+    cardinality: many_to_one
+
+  - api_name: maintains
+    display_name: maintains
+    reverse_api_name: maintenanceRecords
+    reverse_display_name: maintenance records
+    source_object_type: MaintenanceRecord
+    target_object_type: CommercialDrone
+    cardinality: many_to_one
+
+  - api_name: recordsWork
+    display_name: records work on
+    reverse_api_name: maintenanceDone
+    reverse_display_name: maintenance done
+    source_object_type: MaintenanceRecord
+    target_object_type: WorkOrder
+    cardinality: many_to_one
+
+# Entering a registration, certificate or policy needs a second person, so no one person
+# both enters a certificate and checks it. None of these is open to agents: an agent may
+# not put a certificate on the record.
+action_types:
+  - api_name: recordRegistration
+    display_name: Record registration
+    description: Put an aircraft's registration and UIN on the record. A second person checks it against the certificate.
+    target_object_type: AircraftRegistration
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [registrationId, droneId, uin, category]
+      properties:
+        registrationId: {type: string, minLength: 1}
+        droneId: {type: string, minLength: 1}
+        uin: {type: string, minLength: 1}
+        category: {enum: [NANO, MICRO, SMALL, MEDIUM, LARGE]}
+        issuedOn: {type: string, format: date}
+        document: {type: string, minLength: 1}
+    edits:
+      - op: create_object
+        object_type: AircraftRegistration
+        target: "{{ params.registrationId }}"
+        assign:
+          uin: "{{ params.uin }}"
+          category: "{{ params.category }}"
+          status: ACTIVE
+          issuedOn: "{{ params.issuedOn }}"
+          document: "{{ params.document }}"
+      - op: create_link
+        object_type: AircraftRegistration
+        target: "{{ params.registrationId }}"
+        link_type: registers
+        link_target: "{{ params.droneId }}"
+    requires_approval: true
+
+  - api_name: recordTypeCertificate
+    display_name: Record type certificate
+    description: Put a drone model's type certificate on the record. A second person checks it.
+    target_object_type: TypeCertificate
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [certificateNo, model, validUntil]
+      properties:
+        certificateNo: {type: string, minLength: 1}
+        model: {type: string, minLength: 1}
+        issuedBy: {type: string}
+        validUntil: {type: string, format: date}
+        document: {type: string, minLength: 1}
+    edits:
+      - op: create_object
+        object_type: TypeCertificate
+        target: "{{ params.certificateNo }}"
+        assign:
+          model: "{{ params.model }}"
+          issuedBy: "{{ params.issuedBy }}"
+          validUntil: "{{ params.validUntil }}"
+          document: "{{ params.document }}"
+    requires_approval: true
+
+  - api_name: certifyAircraft
+    display_name: Certify aircraft
+    description: Record that a type certificate covers an aircraft of its model.
+    target_object_type: TypeCertificate
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [certificateNo, droneId]
+      properties:
+        certificateNo: {type: string, minLength: 1}
+        droneId: {type: string, minLength: 1}
+    edits:
+      - op: create_link
+        object_type: TypeCertificate
+        target: "{{ params.certificateNo }}"
+        link_type: certifies
+        link_target: "{{ params.droneId }}"
+    requires_approval: true
+
+  - api_name: registerPilot
+    display_name: Register pilot
+    description: Add a person who flies for the company.
+    target_object_type: RemotePilot
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [pilotId, name]
+      properties:
+        pilotId: {type: string, minLength: 1}
+        name: {type: string, minLength: 1}
+    edits:
+      - op: create_object
+        object_type: RemotePilot
+        target: "{{ params.pilotId }}"
+        assign:
+          name: "{{ params.name }}"
+          status: ACTIVE
+
+  - api_name: recordPilotCertificate
+    display_name: Record pilot certificate
+    description: Put a remote pilot certificate on the record. A second person checks it.
+    target_object_type: PilotCertificate
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [pilotCertificateId, pilotId, certificateNo, categories, validUntil]
+      properties:
+        pilotCertificateId: {type: string, minLength: 1}
+        pilotId: {type: string, minLength: 1}
+        certificateNo: {type: string, minLength: 1}
+        categories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {enum: [NANO, MICRO, SMALL, MEDIUM, LARGE]}
+        issuedBy: {type: string}
+        validUntil: {type: string, format: date}
+        document: {type: string, minLength: 1}
+    edits:
+      - op: create_object
+        object_type: PilotCertificate
+        target: "{{ params.pilotCertificateId }}"
+        assign:
+          certificateNo: "{{ params.certificateNo }}"
+          categories: "{{ params.categories }}"
+          issuedBy: "{{ params.issuedBy }}"
+          validUntil: "{{ params.validUntil }}"
+          document: "{{ params.document }}"
+      - op: create_link
+        object_type: PilotCertificate
+        target: "{{ params.pilotCertificateId }}"
+        link_type: heldBy
+        link_target: "{{ params.pilotId }}"
+    requires_approval: true
+
+  - api_name: recordInsurance
+    display_name: Record insurance
+    description: Put a third-party liability policy on the record. A second person checks it.
+    target_object_type: InsurancePolicy
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [policyNo, insurer, validFrom, validUntil]
+      properties:
+        policyNo: {type: string, minLength: 1}
+        insurer: {type: string, minLength: 1}
+        coverAmount: {type: number, minimum: 0}
+        validFrom: {type: string, format: date}
+        validUntil: {type: string, format: date}
+        document: {type: string, minLength: 1}
+    edits:
+      - op: create_object
+        object_type: InsurancePolicy
+        target: "{{ params.policyNo }}"
+        assign:
+          insurer: "{{ params.insurer }}"
+          coverAmount: "{{ params.coverAmount }}"
+          validFrom: "{{ params.validFrom }}"
+          validUntil: "{{ params.validUntil }}"
+          document: "{{ params.document }}"
+    requires_approval: true
+
+  - api_name: coverAircraft
+    display_name: Cover aircraft
+    description: Record that an insurance policy covers an aircraft.
+    target_object_type: InsurancePolicy
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [policyNo, droneId]
+      properties:
+        policyNo: {type: string, minLength: 1}
+        droneId: {type: string, minLength: 1}
+    edits:
+      - op: create_link
+        object_type: InsurancePolicy
+        target: "{{ params.policyNo }}"
+        link_type: covers
+        link_target: "{{ params.droneId }}"
+    requires_approval: true
+
+  - api_name: requestFlightAuthorisation
+    display_name: Request flight authorisation
+    description: Record that permission for an area and window has been applied for on the official portal.
+    target_object_type: FlightAuthorisation
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [authorisationId, zone, windowStart, windowEnd]
+      properties:
+        authorisationId: {type: string, minLength: 1}
+        zone: {enum: [GREEN, YELLOW, RED]}
+        area: {type: object}
+        ceilingM: {type: number, minimum: 0}
+        windowStart: {type: string, format: date-time}
+        windowEnd: {type: string, format: date-time}
+    edits:
+      - op: create_object
+        object_type: FlightAuthorisation
+        target: "{{ params.authorisationId }}"
+        assign:
+          zone: "{{ params.zone }}"
+          status: REQUESTED
+          area: "{{ params.area }}"
+          ceilingM: "{{ params.ceilingM }}"
+          windowStart: "{{ params.windowStart }}"
+          windowEnd: "{{ params.windowEnd }}"
+
+  - api_name: recordPermissionGranted
+    display_name: Record permission granted
+    description: Record the official portal's grant, with its reference and document. A second person checks it.
+    target_object_type: FlightAuthorisation
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [authorisationId, permissionRef]
+      properties:
+        authorisationId: {type: string, minLength: 1}
+        permissionRef: {type: string, minLength: 1}
+        document: {type: string, minLength: 1}
+    edits:
+      - op: modify_object
+        object_type: FlightAuthorisation
+        target: "{{ params.authorisationId }}"
+        assign:
+          status: GRANTED
+          permissionRef: "{{ params.permissionRef }}"
+          document: "{{ params.document }}"
+    requires_approval: true
+
+  - api_name: recordMaintenance
+    display_name: Record maintenance
+    description: Record work done on an aircraft.
+    target_object_type: MaintenanceRecord
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [maintenanceId, droneId, kind, summary, doneOn, doneBy]
+      properties:
+        maintenanceId: {type: string, minLength: 1}
+        droneId: {type: string, minLength: 1}
+        kind: {enum: [INSPECTION, REPAIR, PART_REPLACEMENT, FIRMWARE_UPDATE, CALIBRATION]}
+        summary: {type: string, minLength: 1}
+        doneOn: {type: string, format: date}
+        doneBy: {type: string, minLength: 1}
+        flightHoursAt: {type: number, minimum: 0}
+    edits:
+      - op: create_object
+        object_type: MaintenanceRecord
+        target: "{{ params.maintenanceId }}"
+        assign:
+          kind: "{{ params.kind }}"
+          summary: "{{ params.summary }}"
+          doneOn: "{{ params.doneOn }}"
+          doneBy: "{{ params.doneBy }}"
+          flightHoursAt: "{{ params.flightHoursAt }}"
+      - op: create_link
+        object_type: MaintenanceRecord
+        target: "{{ params.maintenanceId }}"
+        link_type: maintains
+        link_target: "{{ params.droneId }}"
