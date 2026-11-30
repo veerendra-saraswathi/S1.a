@@ -8,7 +8,9 @@
 #   above its ceiling   maxAltitudeM > plannedCeilingM
 #   outside its window  takeoffAt before plannedStart, or landedAt after plannedEnd
 #
-# Either is an exceedance. A flight with one may only close with
+#   outside its area    its track not inside its planned area (PostGIS, covered_by)
+#
+# Any of them is an exceedance. A flight with one may only close with
 # closeFlightWithExceedance, which records the Occurrence; a flight without may only
 # close with closeFlight. When the plan cannot be read (no ceiling, a window that will
 # not parse), it is treated as exceeded: nothing closes clean on an unknown.
@@ -34,6 +36,13 @@ governs if with_occurrence
 plan := object.get(input, ["target", "properties"], {})
 
 p := object.get(input, "parameters", {})
+
+# The track the request names, with the flight it belongs to and PostGIS's answer.
+track := object.get(input, ["context", "track"], null)
+
+track_is_this_flights if p.flightId in object.get(track, ["links", "trackOf"], [])
+
+has_planned_area if is_object(plan.plannedArea)
 
 # --- what was flown ----------------------------------------------------------------
 
@@ -62,9 +71,19 @@ within_window if {
 	landed_ns <= time.parse_rfc3339_ns(plan.plannedEnd)
 }
 
+# A flight planned without an area (green zone) has none to leave. One with an area
+# stays inside it only if PostGIS says so; unknown is outside.
+within_area if not has_planned_area
+
+within_area if {
+	has_planned_area
+	object.get(track, ["covered_by", "flight"], null) == true
+}
+
 within_authorisation if {
 	within_ceiling
 	within_window
+	within_area
 }
 
 exceedances contains sprintf("it reached %v m against a ceiling of %v m", [p.maxAltitudeM, object.get(plan, "plannedCeilingM", "no recorded")]) if not within_ceiling
@@ -73,6 +92,8 @@ exceedances contains sprintf("it flew from %v to %v, outside its window of %v to
 	object.get(p, "takeoffAt", "?"), object.get(p, "landedAt", "?"),
 	object.get(plan, "plannedStart", "?"), object.get(plan, "plannedEnd", "?"),
 ]) if not within_window
+
+exceedances contains "its track left its planned area" if not within_area
 
 # --- the decision ------------------------------------------------------------------
 
@@ -85,6 +106,13 @@ deny contains "the flight does not exist" if not input.target.primary_key
 deny contains sprintf("only an AUTHORISED flight can be closed; this one is %v", [object.get(plan, "status", null)]) if {
 	input.target.primary_key
 	object.get(plan, "status", null) != "AUTHORISED"
+}
+
+deny contains "the track does not exist" if track == null
+
+deny contains "the track named is not this flight's" if {
+	track != null
+	not track_is_this_flights
 }
 
 deny contains "the flight's times or height do not make sense: take-off must come before landing, and height must be a number of metres" if not flown_well_formed

@@ -15,8 +15,13 @@ flight: with closeFlight if it stayed inside its ceiling and window, with
 closeFlightWithExceedance, which records an Occurrence, if it did not. S2's policy
 (policies/s2/compliance/close.rego) makes the same comparison and refuses the wrong one.
 
-It refuses to close a flight it cannot see: no telemetry above 1 m in the window, or
-height without the motors ever armed.
+Before closing it records the flight's track: the drone's reported positions from
+take-off to landing, as a FlightTrack. If the flight has a planned area, the closer
+checks the track against it to choose the action and describe the occurrence; S2's
+policy asks PostGIS the same question and refuses the wrong action.
+
+It refuses to close a flight it cannot see: no telemetry above 1 m in the window, height
+without the motors ever armed, or fewer than two positions while airborne.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ from __future__ import annotations
 import argparse
 import sys
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from typing import Any
 
 import httpx
@@ -31,6 +37,27 @@ import httpx
 AIRBORNE_M = 1.0
 MARGIN = timedelta(minutes=30)
 CHUNK = timedelta(minutes=5)  # at 10 Hz, 3,000 points: inside S2's 10,000 per read
+
+
+MAX_TRACK_POINTS = 2000
+
+
+def ring_contains(ring: list[list[float]], lon: float, lat: float) -> bool:
+    """Ray casting: whether a point lies inside a closed ring of [lon, lat] pairs."""
+    inside = False
+    for (x1, y1), (x2, y2) in pairwise(ring):
+        if (y1 > lat) != (y2 > lat) and lon < x1 + (lat - y1) * (x2 - x1) / (y2 - y1):
+            inside = not inside
+    return inside
+
+
+def area_contains(area: dict[str, Any], lon: float, lat: float) -> bool:
+    """Whether a point lies inside a GeoJSON Polygon or MultiPolygon (holes excluded)."""
+    polygons = [area["coordinates"]] if area["type"] == "Polygon" else area["coordinates"]
+    return any(
+        ring_contains(rings[0], lon, lat) and not any(ring_contains(hole, lon, lat) for hole in rings[1:])
+        for rings in polygons
+    )
 
 
 def parse(ts: str) -> datetime:
@@ -59,6 +86,21 @@ class S2:
         if response.status_code != 200:
             sys.exit(f"GET {path} -> {response.status_code}\n{response.text[:300]}")
         return response.json()
+
+    def positions(self, drone: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
+        """Every reported position in [start, end], read in chunks like the series."""
+        points: list[dict[str, Any]] = []
+        t = start
+        while t <= end:
+            upto = min(t + CHUNK, end + timedelta(milliseconds=1))
+            body = self.get(
+                f"/v1/objects/CommercialDrone/{drone}/positions", start=iso(t), end=iso(upto), limit=10000
+            )
+            if len(body["points"]) == 10000:
+                sys.exit(f"more than 10,000 positions in five minutes from {iso(t)}: lower the gateway's rate")
+            points += body["points"]
+            t = upto
+        return points
 
     def series(self, drone: str, prop: str, start: datetime, end: datetime) -> list[tuple[datetime, float]]:
         """Every point in [start, end), read in chunks so none is cut off by the per-read limit."""
@@ -141,8 +183,51 @@ def main() -> None:
     peak = round(max(h for _, h in up), 1)
     print(f"  airborne {iso(takeoff)} to {iso(landed)}, most height gained {peak} m")
 
-    flown = {"flightId": args.flight, "takeoffAt": iso(takeoff), "landedAt": iso(landed), "maxAltitudeM": peak}
+    # The track: every position reported while airborne, thinned evenly if there are many.
+    positions = s2.positions(drone, takeoff, landed)
+    if len(positions) < 2:
+        sys.exit(f"{len(positions)} positions reported while airborne: no track, refusing to close")
+    step = max(1, -(-len(positions) // MAX_TRACK_POINTS))
+    kept_points = positions[::step]
+    if kept_points[-1] is not positions[-1]:
+        kept_points.append(positions[-1])
+    track_id = f"TRK-{args.flight}"
+    record = s2.client.post(
+        "/v1/actions/recordTrack/apply",
+        json={
+            "parameters": {
+                "trackId": track_id,
+                "flightId": args.flight,
+                "path": {"type": "LineString", "coordinates": [[p["lon"], p["lat"]] for p in kept_points]},
+                "pointCount": len(positions),
+                "firstAt": positions[0]["time"],
+                "lastAt": positions[-1]["time"],
+            }
+        },
+        headers={"Idempotency-Key": f"record-track:{args.flight}"},
+    )
+    if record.status_code not in (200, 409):
+        sys.exit(f"recordTrack -> {record.status_code}\n{record.text}")
+    print(f"  track {track_id}: {len(positions)} positions, {len(kept_points)} in the path")
+
+    flown = {
+        "flightId": args.flight,
+        "trackId": track_id,
+        "takeoffAt": iso(takeoff),
+        "landedAt": iso(landed),
+        "maxAltitudeM": peak,
+    }
     found: list[tuple[datetime, str]] = []
+    area = plan.get("plannedArea")
+    if isinstance(area, dict):
+        outside = [p for p in positions if not area_contains(area, p["lon"], p["lat"])]
+        if outside:
+            found.append(
+                (
+                    parse(outside[0]["time"]),
+                    f"its track left its planned area: {len(outside)} of {len(positions)} positions outside",
+                )
+            )
     if not isinstance(ceiling, (int, float)):
         found.append((takeoff, "no ceiling is on record for it"))
     elif peak > ceiling:

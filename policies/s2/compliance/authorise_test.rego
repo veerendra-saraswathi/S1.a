@@ -132,15 +132,51 @@ test_build_not_cleared_is_refused if {
 
 test_no_build_is_refused if rules_of(changed("flight", {"followed": {"flewBuild": []}})) == {"IN-SW-1"}
 
-# Until the area is checked in PostGIS, a yellow-zone flight is refused even with a
-# granted permission that covers it in every other way.
-test_yellow_zone_is_refused_until_the_area_is_checked if {
-	permit := obj("FlightAuthorisation", "AUTH-1", {
+# A yellow-zone flight under a granted permit that covers its window and ceiling. Whether
+# its planned area lies inside the permit's is PostGIS's answer, in covered_by.
+permit := {
+	"object_type": "FlightAuthorisation",
+	"primary_key": "AUTH-1",
+	"properties": {
 		"status": "GRANTED", "zone": "YELLOW", "ceilingM": 120,
 		"windowStart": "2027-01-10T04:00:00Z", "windowEnd": "2027-01-10T08:00:00Z",
-	})
-	i := changed("flight", {"properties": {"plannedZone": "YELLOW"}, "followed": {"authorisedBy": [permit]}})
+	},
+	"links": {},
+}
+
+yellow(covered) := object.union(
+	request({
+		"flight": object.union(flight, {
+			"properties": {"plannedZone": "YELLOW"},
+			"followed": {"authorisedBy": [permit]},
+			"covered_by": {"permit": covered},
+		}),
+		"drone": drone,
+		"pilot": pilot,
+		"permit": permit,
+	}),
+	{"parameters": {"authorisationId": "AUTH-1"}},
+)
+
+test_yellow_zone_inside_its_permit_is_authorised if {
+	authorise.allow with input as yellow(true)
+}
+
+test_yellow_zone_outside_its_permit_is_refused if rules_of(yellow(false)) == {"IN-AIR-1"}
+
+# No planned area, or PostGIS could not say: not inside.
+test_yellow_zone_with_unknown_area_is_refused if rules_of(yellow(null)) == {"IN-AIR-1"}
+
+test_yellow_zone_without_naming_the_permit_is_refused if {
+	i := json.remove(yellow(true), ["parameters/authorisationId", "context/permit"])
 	rules_of(i) == {"IN-AIR-1"}
+}
+
+test_naming_a_permit_not_attached_is_refused if {
+	other := object.union(permit, {"primary_key": "AUTH-9"})
+	i := object.union(yellow(true), {"context": {"permit": other}, "parameters": {"authorisationId": "AUTH-9"}})
+	refused_because(i, "the permit named is not the one attached to this flight")
+	"IN-AIR-1" in rules_of(i)
 }
 
 # --- IN-MX-1, as this company reads it ------------------------------------------------

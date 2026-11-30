@@ -21,6 +21,7 @@ flight := {
 
 flown := {
 	"flightId": "FLT-0002",
+	"trackId": "TRK-FLT-0002",
 	"takeoffAt": "2026-12-15T04:41:10Z",
 	"landedAt": "2026-12-15T04:44:30Z",
 	"maxAltitudeM": 30.2,
@@ -33,7 +34,19 @@ occurrence := {
 	"severity": "INCIDENT",
 }
 
-request(action, params, target) := {
+# The track the closer recorded. covered_by is PostGIS's answer for the planned area:
+# null here, as the flight above has none.
+track(covered) := {
+	"object_type": "FlightTrack",
+	"primary_key": "TRK-FLT-0002",
+	"properties": {"trackId": "TRK-FLT-0002"},
+	"links": {"trackOf": ["FLT-0002"]},
+	"covered_by": {"flight": covered},
+}
+
+request(action, params, target) := request_with(action, params, target, track(null))
+
+request_with(action, params, target, t) := {
 	"stage": "request",
 	"actor": operator,
 	"requested_by": operator.id,
@@ -41,7 +54,7 @@ request(action, params, target) := {
 	"action": {"api_name": action, "version": 1, "requires_approval": false, "agent_access": "none"},
 	"parameters": params,
 	"target": target,
-	"context": {},
+	"context": {"track": t, "flight": target},
 }
 
 closing(params) := request("closeFlight", params, flight)
@@ -134,4 +147,43 @@ test_a_missing_height_is_refused if {
 test_another_action_is_refused if {
 	i := request("authoriseFlight", flown, flight)
 	"this policy does not govern that action" in refused(i)
+}
+
+# --- its area ------------------------------------------------------------------------
+
+area := {"type": "Polygon", "coordinates": [[[78.348, 17.439], [78.351, 17.439], [78.351, 17.442], [78.348, 17.442], [78.348, 17.439]]]}
+
+with_area := object.union(flight, {"properties": {"plannedArea": area}})
+
+test_a_track_inside_its_planned_area_closes_plainly if {
+	close.allow with input as request_with("closeFlight", flown, with_area, track(true))
+}
+
+test_a_track_leaving_its_planned_area_must_record_an_occurrence if {
+	i := request_with("closeFlight", flown, with_area, track(false))
+	not close.allow with input as i
+	some r in refused(i)
+	contains(r, "its track left its planned area")
+	close.allow with input as request_with("closeFlightWithExceedance", object.union(flown, occurrence), with_area, track(false))
+}
+
+# PostGIS could not answer: not inside.
+test_an_unknown_answer_counts_as_leaving if {
+	not close.allow with input as request_with("closeFlight", flown, with_area, track(null))
+}
+
+# A flight planned without an area has none to leave.
+test_no_planned_area_is_not_checked if close.allow with input as request_with("closeFlight", flown, flight, track(null))
+
+test_a_missing_track_is_refused if {
+	i := request_with("closeFlight", flown, flight, null)
+	not close.allow with input as i
+	"the track does not exist" in refused(i)
+}
+
+test_another_flights_track_is_refused if {
+	t := object.union(track(true), {"links": {"trackOf": ["FLT-0009"]}})
+	i := request_with("closeFlight", flown, flight, t)
+	not close.allow with input as i
+	"the track named is not this flight's" in refused(i)
 }

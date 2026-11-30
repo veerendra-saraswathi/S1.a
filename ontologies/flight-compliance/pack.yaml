@@ -2,6 +2,7 @@
 #
 #   AircraftRegistration, TypeCertificate, InsurancePolicy -> CommercialDrone <- Flight
 #   PilotCertificate -> RemotePilot <- Flight -> FlightAuthorisation, SoftwareBuild
+#   FlightTrack -> Flight   the path flown, from telemetry
 #
 # It joins the operational record (who flew what, where, under which permission) to the
 # engineering record in drone-engineering (which build flew, and how it was cleared).
@@ -13,12 +14,14 @@
 # pre-flight gate, authoriseFlight, decided by policies/s2/compliance/authorise.rego.
 # C2 closes a flight from telemetry: closeFlight, or closeFlightWithExceedance, which
 # also records the Occurrence. policies/s2/compliance/close.rego decides which applies.
+# 0.4.0 adds areas: a flight's planned area must lie inside its permit (checked in PostGIS
+# at authorisation), and its track inside its planned area (checked at closing).
 #
 # Apply it to a running S2 engine (needs core-fleet and drone-engineering first):
 #   make apply-compliance
 
 name: flight-compliance
-version: 0.3.0
+version: 0.4.0
 description: Registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
 requires: [core-fleet, drone-engineering]
 
@@ -143,10 +146,24 @@ object_types:
         display_name: Planned zone
         data_type: string
         constraints: {enum: [GREEN, YELLOW, RED]}
+      # Where it will fly. Needed in a yellow or red zone, where it must lie inside the
+      # permit's area. It is the flight's one geometry; the path flown is a FlightTrack.
+      - {api_name: plannedArea, display_name: Planned area, data_type: geoshape}
       - {api_name: takeoffAt, display_name: Take-off, data_type: timestamp}
       - {api_name: landedAt, display_name: Landed, data_type: timestamp}
       - {api_name: maxAltitudeM, display_name: Highest altitude flown, data_type: double, unit: m AGL}
       - {api_name: statusNote, display_name: Status note, data_type: string}
+
+  - api_name: FlightTrack
+    display_name: Flight track
+    description: The path a flight flew, built from its drone's reported positions.
+    ui: {icon: route, color: "#185FA5"}
+    properties:
+      - {api_name: trackId, display_name: Track ID, data_type: string, is_primary_key: true}
+      - {api_name: path, display_name: Path, data_type: geoshape, is_required: true}
+      - {api_name: pointCount, display_name: Positions used, data_type: integer}
+      - {api_name: firstAt, display_name: First position, data_type: timestamp}
+      - {api_name: lastAt, display_name: Last position, data_type: timestamp}
 
   - api_name: MaintenanceRecord
     display_name: Maintenance record
@@ -257,6 +274,14 @@ link_types:
     reverse_api_name: occurrences
     reverse_display_name: occurrences
     source_object_type: Occurrence
+    target_object_type: Flight
+    cardinality: many_to_one
+
+  - api_name: trackOf
+    display_name: track of
+    reverse_api_name: tracks
+    reverse_display_name: tracks
+    source_object_type: FlightTrack
     target_object_type: Flight
     cardinality: many_to_one
 
@@ -557,6 +582,7 @@ action_types:
         plannedEnd: {type: string, format: date-time}
         plannedCeilingM: {type: number, minimum: 0}
         plannedZone: {enum: [GREEN, YELLOW, RED]}
+        plannedArea: {type: object}
         droneId: {type: string, minLength: 1}
         pilotId: {type: string, minLength: 1}
         buildId: {type: string, minLength: 1}
@@ -572,6 +598,7 @@ action_types:
           plannedEnd: "{{ params.plannedEnd }}"
           plannedCeilingM: "{{ params.plannedCeilingM }}"
           plannedZone: "{{ params.plannedZone }}"
+          plannedArea: "{{ params.plannedArea }}"
       - op: create_link
         object_type: Flight
         target: "{{ params.flightId }}"
@@ -622,6 +649,9 @@ action_types:
         flightId: {type: string, minLength: 1}
         droneId: {type: string, minLength: 1}
         pilotId: {type: string, minLength: 1}
+        # The permit a yellow- or red-zone flight flies under, so PostGIS can check its
+        # planned area lies inside the permit's. It must be the one attached to the flight.
+        authorisationId: {type: string, minLength: 1}
     edits:
       - op: modify_object
         object_type: Flight
@@ -636,6 +666,10 @@ action_types:
         key: "{{ params.flightId }}"
         links: [flownBy, pilotedBy]
         follow: {flewBuild: [], authorisedBy: []}
+        covered_by: [permit]
+      permit:
+        object_type: FlightAuthorisation
+        key: "{{ params.authorisationId }}"
       drone:
         object_type: CommercialDrone
         key: "{{ params.droneId }}"
@@ -658,6 +692,36 @@ action_types:
   # its ceiling or outside its window can only close with closeFlightWithExceedance,
   # which records the Occurrence in the same transaction: no exceedance closes quietly.
 
+  - api_name: recordTrack
+    display_name: Record track
+    description: Record the path a flight flew, built from its drone's reported positions.
+    target_object_type: FlightTrack
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [trackId, flightId, path, pointCount, firstAt, lastAt]
+      properties:
+        trackId: {type: string, minLength: 1}
+        flightId: {type: string, minLength: 1}
+        path: {type: object}
+        pointCount: {type: integer, minimum: 2}
+        firstAt: {type: string, format: date-time}
+        lastAt: {type: string, format: date-time}
+    edits:
+      - op: create_object
+        object_type: FlightTrack
+        target: "{{ params.trackId }}"
+        assign:
+          path: "{{ params.path }}"
+          pointCount: "{{ params.pointCount }}"
+          firstAt: "{{ params.firstAt }}"
+          lastAt: "{{ params.lastAt }}"
+      - op: create_link
+        object_type: FlightTrack
+        target: "{{ params.trackId }}"
+        link_type: trackOf
+        link_target: "{{ params.flightId }}"
+
   - api_name: closeFlight
     display_name: Close flight
     description: Record a flight as flown, inside its authorisation, from its telemetry.
@@ -665,9 +729,10 @@ action_types:
     parameters:
       type: object
       additionalProperties: false
-      required: [flightId, takeoffAt, landedAt, maxAltitudeM]
+      required: [flightId, trackId, takeoffAt, landedAt, maxAltitudeM]
       properties:
         flightId: {type: string, minLength: 1}
+        trackId: {type: string, minLength: 1}
         takeoffAt: {type: string, format: date-time}
         landedAt: {type: string, format: date-time}
         maxAltitudeM: {type: number, minimum: 0}
@@ -682,6 +747,16 @@ action_types:
           maxAltitudeM: "{{ params.maxAltitudeM }}"
           statusNote: Closed from telemetry, inside its authorisation.
     policy_path: s2/compliance/close
+    # The track, its flight, and whether PostGIS finds the track inside the planned area.
+    policy_context:
+      track:
+        object_type: FlightTrack
+        key: "{{ params.trackId }}"
+        links: [trackOf]
+        covered_by: [flight]
+      flight:
+        object_type: Flight
+        key: "{{ params.flightId }}"
 
   - api_name: closeFlightWithExceedance
     display_name: Close flight with exceedance
@@ -690,9 +765,10 @@ action_types:
     parameters:
       type: object
       additionalProperties: false
-      required: [flightId, takeoffAt, landedAt, maxAltitudeM, occurrenceId, occurredAt, summary, severity]
+      required: [flightId, trackId, takeoffAt, landedAt, maxAltitudeM, occurrenceId, occurredAt, summary, severity]
       properties:
         flightId: {type: string, minLength: 1}
+        trackId: {type: string, minLength: 1}
         takeoffAt: {type: string, format: date-time}
         landedAt: {type: string, format: date-time}
         maxAltitudeM: {type: number, minimum: 0}
@@ -723,3 +799,13 @@ action_types:
         link_type: occurredOn
         link_target: "{{ params.flightId }}"
     policy_path: s2/compliance/close
+    # The track, its flight, and whether PostGIS finds the track inside the planned area.
+    policy_context:
+      track:
+        object_type: FlightTrack
+        key: "{{ params.trackId }}"
+        links: [trackOf]
+        covered_by: [flight]
+      flight:
+        object_type: Flight
+        key: "{{ params.flightId }}"

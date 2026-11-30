@@ -31,6 +31,7 @@ SITL_VEHICLE=DRN-0002`, `make sitl-fly`) and close from telemetry (`make close-f
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -106,6 +107,24 @@ EVIDENCE: list[tuple[str, dict[str, Any]]] = [
 
 AUTHORISE = {"flightId": FLIGHT, "droneId": DRONE, "pilotId": PILOT}
 
+# tools/sitl/fly.py flies a 100 m square north and east of SITL's home; its centre.
+SITL_HOME = (17.4401, 78.3489)  # lat, lon
+SORTIE_CENTRE = (SITL_HOME[0] + 50 / 111_320, SITL_HOME[1] + 50 / (111_320 * math.cos(math.radians(SITL_HOME[0]))))
+
+
+def square(half_m: float) -> dict[str, Any]:
+    """A GeoJSON square, half_m from the sortie's centre to each side."""
+    lat, lon = SORTIE_CENTRE
+    dlat, dlon = half_m / 111_320, half_m / (111_320 * math.cos(math.radians(lat)))
+    ring = [
+        [lon - dlon, lat - dlat],
+        [lon + dlon, lat - dlat],
+        [lon + dlon, lat + dlat],
+        [lon - dlon, lat + dlat],
+        [lon - dlon, lat - dlat],
+    ]
+    return {"type": "Polygon", "coordinates": [[[round(x, 7), round(y, 7)] for x, y in ring]]}
+
 
 class Stack:
     def __init__(self, api: str, token_url: str, client_id: str) -> None:
@@ -155,10 +174,11 @@ def reasons(response: httpx.Response) -> list[str]:
     return (detail.get("reasons") if isinstance(detail, dict) else None) or [response.text[:200]]
 
 
-def authorise(stack: Stack, attempt: str, flight: str = FLIGHT) -> bool:
+def authorise(stack: Stack, attempt: str, flight: str = FLIGHT, permit: str | None = None) -> bool:
+    params = {**AUTHORISE, "flightId": flight, **({"authorisationId": permit} if permit else {})}
     response = stack.client.post(
         "/v1/actions/authoriseFlight/apply",
-        json={"parameters": {**AUTHORISE, "flightId": flight}},
+        json={"parameters": params},
         headers=stack.headers("operator"),
     )
     if response.status_code == 200:
@@ -179,6 +199,13 @@ def main() -> None:
     parser.add_argument("--client-id", default="s2-cli")
     parser.add_argument("--flight", help="plan and authorise another flight for DRN-0002, starting now")
     parser.add_argument("--ceiling", type=float, default=60, help="its ceiling, m above take-off (default 60)")
+    parser.add_argument("--zone", choices=["GREEN", "YELLOW", "RED"], default="GREEN")
+    parser.add_argument(
+        "--area-half-m", type=float, help="plan an area: a square this far from the sortie's centre to each side"
+    )
+    parser.add_argument(
+        "--permit-half-m", type=float, default=300, help="yellow/red: the permit's square (default 300 m)"
+    )
     args = parser.parse_args()
     stack = Stack(args.api, args.token_url, args.client_id)
 
@@ -186,18 +213,45 @@ def main() -> None:
         # From now: a sortie launched straight after takes at least half a minute to arm.
         # Back-dating the window would reach into a sortie the drone just flew.
         now = datetime.now(UTC).replace(microsecond=0)
+        def ts(t: datetime) -> str:
+            return t.isoformat().replace("+00:00", "Z")
+
         plan = {
             **PLAN,
             "flightId": args.flight,
             "purpose": "SITL sortie",
-            "plannedStart": now.isoformat().replace("+00:00", "Z"),
-            "plannedEnd": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            "plannedStart": ts(now),
+            "plannedEnd": ts(now + timedelta(hours=1)),
             "plannedCeilingM": args.ceiling,
+            "plannedZone": args.zone,
         }
-        print(f"Plan {args.flight}: {DRONE}, {plan['plannedStart']} to {plan['plannedEnd']}, ceiling {args.ceiling} m")
+        if args.area_half_m:
+            plan["plannedArea"] = square(args.area_half_m)
+        area = f", area +/-{args.area_half_m:g} m" if args.area_half_m else ""
+        print(f"Plan {args.flight}: {DRONE}, {args.zone.lower()} zone, ceiling {args.ceiling:g} m{area}")
+        permit = None
+        if args.zone != "GREEN":
+            # The permit, as the official portal would grant it: asked for, then recorded as
+            # granted with its reference, which a second person checks.
+            permit = f"AUTH-{args.flight}"
+            print(f"  permit {permit}: {args.zone.lower()} zone, +/-{args.permit_half_m:g} m, ceiling 120 m")
+            stack.act(
+                "requestFlightAuthorisation",
+                {
+                    "authorisationId": permit,
+                    "zone": args.zone,
+                    "area": square(args.permit_half_m),
+                    "ceilingM": 120,
+                    "windowStart": ts(now - timedelta(minutes=5)),
+                    "windowEnd": ts(now + timedelta(hours=2)),
+                },
+            )
+            stack.act("recordPermissionGranted", {"authorisationId": permit, "permissionRef": f"DEMO-{permit}"})
         stack.act("planFlight", plan)
-        if not authorise(stack, "Request", args.flight):
-            sys.exit("refused: run `make flight-demo` first, which completes DRN-0002's record")
+        if permit:
+            stack.act("attachAuthorisation", {"flightId": args.flight, "authorisationId": permit})
+        if not authorise(stack, "Request", args.flight, permit):
+            sys.exit("refused: see the reasons above (run `make flight-demo` first for DRN-0002's record)")
         return
 
     print(f"Plan {FLIGHT}: {PLAN['purpose']}, {DRONE}, {PLAN['plannedZone'].lower()} zone, {PLAN['plannedCeilingM']} m")

@@ -4,7 +4,8 @@
 # the record through the action's policy_context, with their linked objects followed:
 # the drone's registrations, type certificates, insurance, maintenance and subsystems
 # with their anomalies; the pilot's certificates; the flight's build and permission.
-# The requester supplies keys, never evidence.
+# The requester supplies keys, never evidence. For a yellow- or red-zone flight it also
+# names the permit, and S2 asks PostGIS whether the planned area lies inside the permit's.
 #
 # This file turns that into one flight case and asks the active regulatory profile
 # (profile.rego). Every unmet rule is a reason in `deny`, so a refusal names them all,
@@ -43,6 +44,9 @@ flight := object.get(ctx, "flight", null)
 drone := object.get(ctx, "drone", null)
 
 pilot := object.get(ctx, "pilot", null)
+
+# The permit the request names (authorisationId), for the area check.
+permit := object.get(ctx, "permit", null)
 
 fp := object.get(ctx, ["flight", "properties"], {})
 
@@ -106,6 +110,26 @@ open_critical_anomalies := [a.primary_key |
 	not closed(a)
 ]
 
+# --- the area: PostGIS, through policy_context covered_by -------------------------------
+
+attached_permits := {a.primary_key | some a in followed(flight, "authorisedBy")}
+
+permit_attached if {
+	permit != null
+	permit.primary_key in attached_permits
+}
+
+# The planned area lies inside the permit's, as PostGIS computed it. A missing area, a
+# missing permit, or a permit other than the flight's is not inside.
+area_inside_permit if {
+	permit_attached
+	object.get(flight, ["covered_by", "permit"], null) == true
+}
+
+default area_within_authorisation := false
+
+area_within_authorisation if area_inside_permit
+
 inspected_recently if {
 	start := time.parse_rfc3339_ns(fp.plannedStart)
 	some m in followed(drone, "maintenanceRecords")
@@ -127,10 +151,8 @@ case := {
 		"window_end": get(fp, "plannedEnd"),
 		"ceiling_m": get(fp, "plannedCeilingM"),
 		"zone": get(fp, "plannedZone"),
-		# Whether the flight's area lies inside its permission is a geometry question for
-		# PostGIS, which this gate does not ask yet. Unknown means not passed: yellow- and
-		# red-zone flights are refused until it does.
-		"area_within_authorisation": null,
+		# Computed in PostGIS: the planned area inside the attached permit's area.
+		"area_within_authorisation": area_within_authorisation,
 	},
 	"aircraft": {"drone_id": get(drone, "primary_key"), "model": get(dp, "model")},
 	"registration": registration,
@@ -199,6 +221,11 @@ deny contains "the aircraft named is not the one planned for this flight" if {
 deny contains "the pilot named is not the one planned for this flight" if {
 	flight != null
 	not named_pilot_flies_it
+}
+
+deny contains "the permit named is not the one attached to this flight" if {
+	input.parameters.authorisationId
+	not permit_attached
 }
 
 deny contains "the record behind this flight is too large to read whole; refusing rather than judging from part of it" if truncated_somewhere

@@ -60,7 +60,8 @@ Link names are the pack's (`ontologies/flight-compliance/pack.yaml`); each has a
 | `PilotCertificate` | A remote pilot certificate (RPC) | `certificateNo`, `categories`, `issuedBy` (the training organisation), `validUntil` |
 | `InsurancePolicy` | Third-party liability cover | `policyNo`, `insurer`, `coverAmount`, `validFrom`, `validUntil` |
 | `FlightAuthorisation` | Permission for an area and time | `zone` (GREEN, YELLOW, RED), `permissionRef` (the official portal's reference), `area` (geoshape), `ceilingM`, `windowStart`, `windowEnd`, `status` |
-| `Flight` | One flight, from plan to landing | `flightId`, `plannedStart`, `plannedEnd`, `plannedCeilingM`, `plannedZone`, `takeoffAt`, `landedAt`, `maxAltitudeM`, `status`. The track is still to come |
+| `Flight` | One flight, from plan to landing | `flightId`, `plannedStart`, `plannedEnd`, `plannedCeilingM`, `plannedZone`, `plannedArea` (its one geometry), `takeoffAt`, `landedAt`, `maxAltitudeM`, `status` |
+| `FlightTrack` | The path a flight flew, from its drone's reported positions | `trackId`, `path` (LineString), `pointCount`, `firstAt`, `lastAt` |
 | `MaintenanceRecord` | Work done on an aircraft | `kind`, `doneOn`, `doneBy`, `flightHoursAt` |
 | `Occurrence` | An incident or accident | `severity`, `occurredAt`, `reportedToRegulatorOn`, `summary` |
 
@@ -96,7 +97,7 @@ IN-MX-1 is a company rule, and these are the company's readings of it, set in `a
 Two things the gate takes on trust for now, both written on the record:
 
 - **The zone.** `plannedZone` is what the planner read from the official airspace map. Nothing checks it against the map yet.
-- **The area.** Whether the flight's area lies inside its permission is a geometry question for PostGIS, which the gate does not ask yet. Unknown counts as not passed, so yellow- and red-zone flights are refused until it does. Green-zone flights can be authorised.
+- **The area is checked in PostGIS.** A yellow- or red-zone request names its permit (`authorisationId`), which must be the one attached to the flight. S2 answers `covered_by`: whether the flight's `plannedArea` lies inside the permit's `area` (`ST_CoveredBy`, a `policy_context` feature added for this). A missing area, a permit that isn't the flight's, or no answer counts as not inside.
 
 `make flight-demo` walks one flight through: a commercial green-zone survey is refused under six rules, the evidence is entered (each certificate approved by a second person, the build cleared through the build gate), and the second request is authorised. Both decisions are in the audit chain.
 
@@ -110,7 +111,7 @@ Limits, written on the record:
 
 - **Height is measured above the take-off point**, not above the ground under the aircraft. Over flat ground they agree; over a slope or a building they don't.
 - **The numbers come from the closer.** It runs with an operator's credentials, and the policy judges the numbers it's given. A service identity for it, and S2 computing the figures itself, come later.
-- **No track yet.** S2 stores positions but serves no endpoint for reading them, so the flight records times and height, not its path. The area check that yellow and red zones need waits for the same thing.
+- **The track and the area.** Before closing, the closer reads the drone's positions from take-off to landing (`GET .../positions`, added to S2 for this) and records them as a `FlightTrack` (`recordTrack`). Both close actions name the track. The policy checks that it belongs to the flight, and asks PostGIS whether it lies inside the flight's planned area: leaving it is an exceedance. A flight planned without an area, which only a green-zone flight can be, has none to leave. The closer checks the same thing itself, to choose the action and describe the occurrence, and S2's answer decides.
 ## The regulatory profile
 
 ```
@@ -167,8 +168,9 @@ Before the first rule is marked `CONFIRMED`, a person qualified in Indian aviati
 | | Delivers | Done when |
 |---|---|---|
 | C0 | The `flight-compliance` pack and the India profile, every regulatory rule `TO_CONFIRM` with its source | Done 2026-11-30. `make apply-compliance` applies the pack to a live S2 (31 definitions, unchanged on a second apply), and `make test-compliance` passes 43 tests, a passing and a failing case for every rule. S2's OPA serves the profile and refuses an empty case under all seven rules |
-| C1 | `authoriseFlight` behind the profile | Done 2026-11-30, green zone only. `make flight-demo` on the Compose stack: refused under IN-REG-1, IN-TC-1, IN-RPC-1, IN-INS-1, IN-SW-1 and IN-MX-1, then authorised once the record was complete. The refusal is in the audit chain with its reasons, and the chain verifies. 73 policy tests. Still to do: the `marking:pii` role, and the area check in PostGIS that yellow and red zones need |
-| C2 | `closeFlight` from telemetry | Done 2026-11-30, without the track. On the Compose stack, ArduCopter SITL flew as DRN-0002 to 30 m. `FLT-DEMO-0002`, authorised to 25 m, closed with occurrence `OCC-FLT-DEMO-0002-1` ("reached 30.1 m against an authorised ceiling of 25 m"). `FLT-DEMO-0004`, authorised to 60 m, closed plainly. 88 policy tests. Needs S2's core-fleet 0.5.0 for the two series. Still to do: the track, once S2 serves positions |
+| C1 | `authoriseFlight` behind the profile | Done 2026-11-30, green zone only. `make flight-demo` on the Compose stack: refused under IN-REG-1, IN-TC-1, IN-RPC-1, IN-INS-1, IN-SW-1 and IN-MX-1, then authorised once the record was complete. The refusal is in the audit chain with its reasons, and the chain verifies. 73 policy tests. Still to do: the `marking:pii` role, and the area check in PostGIS that yellow and red zones need (since done, below) |
+| C2 | `closeFlight` from telemetry | Done 2026-11-30, without the track. On the Compose stack, ArduCopter SITL flew as DRN-0002 to 30 m. `FLT-DEMO-0002`, authorised to 25 m, closed with occurrence `OCC-FLT-DEMO-0002-1` ("reached 30.1 m against an authorised ceiling of 25 m"). `FLT-DEMO-0004`, authorised to 60 m, closed plainly. 88 policy tests. Needs S2's core-fleet 0.5.0 for the two series. Still to do: the track (since done, below) |
+| C2b | The track and the area | Done 2026-11-30. S2 serves positions and answers `covered_by` in PostGIS. Yellow-zone flights under a ±300 m permit, on SITL as DRN-0002: `FLT-DEMO-0006`, planned at ±400 m, was refused under IN-AIR-1 with everything else in order. `FLT-DEMO-0005`, at ±150 m, was authorised, flew, recorded a 1,071-position track and closed plainly. `FLT-DEMO-0007`, at ±30 m, was authorised, flew outside it and closed with `OCC-FLT-DEMO-0007-1` ("its track left its planned area"). 98 policy tests. Needs S2 branch `flight-geometry` |
 | C3 | Workshop views and triage rules | An aircraft's compliance page shows what is valid and what expires next. A triage queue lists insurance and certificates expiring within 30 days |
 | C4 | The evidence bundle | For one flight, an export of every record, document and audit entry that justified it, verifiable offline |
 
