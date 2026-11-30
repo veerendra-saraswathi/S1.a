@@ -34,7 +34,9 @@ jobs:
           repository: veerendra-saraswathi/S2
           ref: phase2-action-executor
           path: .s2
-          sparse-checkout: contracts
+          sparse-checkout: |
+            contracts
+            policies
 
       - name: Gateway tests on Linux
         run: make test-gateway
@@ -44,11 +46,12 @@ jobs:
           make check-contract S2_DIR=.s2
           make test-connectors
 
-      # The pre-flight rules: every rule fires on its failing case, the complete case
-      # passes, and no regulatory rule claims to be confirmed. Runs S2's pinned OPA.
+      # The pre-flight rules and gate: every rule fires on its failing case, the complete
+      # case passes, and no regulatory rule claims to be confirmed. Runs S2's pinned OPA,
+      # with S2's baseline rules (common.rego) from the checkout above.
       - name: Compliance profile tests
         run: |
-          make test-compliance
+          make test-compliance S2_DIR=.s2
           uv run tools/apply-pack/apply.py ontologies/flight-compliance/pack.yaml --dry-run
 
       - name: Build, test, fly SITL, write the record

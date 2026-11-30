@@ -172,6 +172,7 @@ violations contains violation("IN-REG-1", "the aircraft has no active registrati
 
 type_certified if {
 	some tc in case.type_certificates
+	is_string(tc.model)
 	tc.model == case.aircraft.model
 	valid_through_flight(tc.valid_until)
 }
@@ -196,6 +197,7 @@ rpc_exempt if {
 
 pilot_certified if {
 	some pc in case.pilot_certificates
+	is_string(category)
 	category in pc.categories
 	valid_through_flight(pc.valid_until)
 }
@@ -225,8 +227,13 @@ zones := {"GREEN", "YELLOW", "RED"}
 
 known_zone if case.flight.zone in zones
 
+# Rego orders values of different types, so `null <= 120` is true: every comparison
+# with a number first checks that it is one.
+ceiling_known if is_number(case.flight.ceiling_m)
+
 airspace_ok if {
 	case.flight.zone == "GREEN"
+	ceiling_known
 	case.flight.ceiling_m <= green_ceiling_m
 }
 
@@ -241,6 +248,8 @@ permitted if {
 	a.zone == case.flight.zone
 	time.parse_rfc3339_ns(a.window_start) <= starts_ns
 	ends_ns <= time.parse_rfc3339_ns(a.window_end)
+	ceiling_known
+	is_number(a.ceiling_m)
 	case.flight.ceiling_m <= a.ceiling_m
 	case.flight.area_within_authorisation == true
 }

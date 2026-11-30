@@ -79,9 +79,26 @@ Every change goes through a governed action, with the same rules S2 applies ever
 | `reportOccurrence`, `recordOccurrenceReported` | anyone / compliance officer | none / none |
 | `recordMaintenance` | maintenance | none; it closes the `WorkOrder` it names |
 
-C0 ships the actions that build the record: `recordRegistration`, `recordTypeCertificate`, `certifyAircraft`, `registerPilot`, `recordPilotCertificate`, `recordInsurance`, `coverAircraft`, `requestFlightAuthorisation`, `recordPermissionGranted` and `recordMaintenance`. Every action that enters a certificate, registration, policy or granted permission needs a second person. The `Flight` and `Occurrence` actions (`authoriseFlight`, `closeFlight`, `reportOccurrence`) come with C1 and C2.
+C0 ships the actions that build the record: `recordRegistration`, `recordTypeCertificate`, `certifyAircraft`, `registerPilot`, `recordPilotCertificate`, `recordInsurance`, `coverAircraft`, `requestFlightAuthorisation`, `recordPermissionGranted` and `recordMaintenance`. Every action that enters a certificate, registration, policy or granted permission needs a second person. C1 adds `planFlight`, `attachAuthorisation` and `authoriseFlight`. `closeFlight` and the `Occurrence` actions come with C2.
 
-Reading `pii`-marked fields needs a `marking:pii` role. No dev-realm user holds it yet, so in the dev stack a pilot reads back without a name. Granting it to a compliance-officer role is a step for C1.
+Reading `pii`-marked fields needs a `marking:pii` role. No dev-realm user holds it yet, so in the dev stack a pilot reads back without a name. Granting it to a compliance-officer role needs a change to S2's dev realm, and is still to do.
+
+### The pre-flight gate (C1)
+
+`authoriseFlight` names three keys: the flight, the drone and the pilot. It supplies no evidence. Through `policy_context` with `follow` (an S2 feature added for this), S2 shows the policy the flight with its build and permission; the drone with its registrations, type certificates, insurance, maintenance records, and subsystems with the anomalies against them; and the pilot with their certificates. `policies/s2/compliance/authorise.rego` assembles one flight case from that and asks the active profile. Before the rules, it refuses a request that isn't coherent: a flight that doesn't exist or isn't `PLANNED`, a drone or pilot other than the flight's own, or a record too large to read whole.
+
+IN-MX-1 is a company rule, and these are the company's readings of it, set in `authorise.rego` beside their tests:
+
+- A subsystem is flight-critical unless its kind is `PAYLOAD`.
+- An anomaly is open unless its status is `DISMISSED` or `RESOLVED`. One with no status counts as open.
+- Maintenance is overdue without an `INSPECTION` in the 90 days before take-off.
+
+Two things the gate takes on trust for now, both written on the record:
+
+- **The zone.** `plannedZone` is what the planner read from the official airspace map. Nothing checks it against the map yet.
+- **The area.** Whether the flight's area lies inside its permission is a geometry question for PostGIS, which the gate does not ask yet. Unknown counts as not passed, so yellow- and red-zone flights are refused until it does. Green-zone flights can be authorised.
+
+`make flight-demo` walks one flight through: a commercial green-zone survey is refused under six rules, the evidence is entered (each certificate approved by a second person, the build cleared through the build gate), and the second request is authorised. Both decisions are in the audit chain.
 ## The regulatory profile
 
 ```
@@ -95,7 +112,7 @@ policies/s2/compliance/
 
 The catalogue lives in the Rego beside the rules, not in a separate JSON file, so a rule and its source change in one reviewed commit and the tests can hold them to each other. `make test-compliance` runs the tests, using S2's pinned OPA image when `opa` is not installed, and CI runs them on every push. `make install-policy` copies the profile into an S2 checkout.
 
-Every rule fails closed: a missing field or an unparseable date refuses the flight, and an empty case is refused by all seven rules. A rule's reason text must not read a field the case may lack: an undefined value there makes the whole violation undefined, and the rule would pass silently. The tests cover that.
+Every rule fails closed: a missing field or an unparseable date refuses the flight, and an empty case is refused by all seven rules. A rule's reason text must not read a field the case may lack: an undefined value there makes the whole violation undefined, and the rule would pass silently. Two more traps the tests cover: Rego orders values of different types, so `null <= 120` is true and every numeric comparison first checks for a number; and `not <field> in <set>` can fail open when the field is missing, so negations go through a positive helper (`not closed(a)`).
 
 The rules are kept out of the ontology for three reasons:
 
@@ -138,7 +155,7 @@ Before the first rule is marked `CONFIRMED`, a person qualified in Indian aviati
 | | Delivers | Done when |
 |---|---|---|
 | C0 | The `flight-compliance` pack and the India profile, every regulatory rule `TO_CONFIRM` with its source | Done 2026-11-30. `make apply-compliance` applies the pack to a live S2 (31 definitions, unchanged on a second apply), and `make test-compliance` passes 43 tests, a passing and a failing case for every rule. S2's OPA serves the profile and refuses an empty case under all seven rules |
-| C1 | `authoriseFlight` behind the profile | A seeded flight is refused with each unmet rule named, then allowed once the record is complete; both decisions are in the audit chain |
+| C1 | `authoriseFlight` behind the profile | Done 2026-11-30, green zone only. `make flight-demo` on the Compose stack: refused under IN-REG-1, IN-TC-1, IN-RPC-1, IN-INS-1, IN-SW-1 and IN-MX-1, then authorised once the record was complete. The refusal is in the audit chain with its reasons, and the chain verifies. 73 policy tests. Still to do: the `marking:pii` role, and the area check in PostGIS that yellow and red zones need |
 | C2 | `closeFlight` from telemetry | A SITL sortie closes into a `Flight` with its track. A sortie flown above its ceiling raises an `Occurrence` |
 | C3 | Workshop views and triage rules | An aircraft's compliance page shows what is valid and what expires next. A triage queue lists insurance and certificates expiring within 30 days |
 | C4 | The evidence bundle | For one flight, an export of every record, document and audit entry that justified it, verifiable offline |

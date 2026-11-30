@@ -96,6 +96,15 @@ test_tc_missing_model_still_fails if {
 	v.reason == "IN-TC-1 (unconfirmed): no type certificate for model (unknown) is valid for the whole flight"
 }
 
+# Two missing models are not a match.
+test_tc_null_models_do_not_match if {
+	c := with_changes({
+		"aircraft": {"model": null},
+		"type_certificates": [{"certificate_no": "TC-0042", "model": null, "valid_until": "2028-06-30"}],
+	})
+	rules_of(c) == {"IN-TC-1"}
+}
+
 test_tc_nano_exempt if {
 	rules_of(with_changes({"registration": {"category": "NANO"}, "type_certificates": []})) == set()
 }
@@ -155,6 +164,13 @@ test_ins_nano_exempt if {
 test_air_green_above_ceiling_fails if rules_of(with_changes({"flight": {"ceiling_m": 121}})) == {"IN-AIR-1"}
 
 test_air_green_at_ceiling_passes if rules_of(with_changes({"flight": {"ceiling_m": 120}})) == set()
+
+# Rego orders null below every number; a missing ceiling must not pass as "at or below".
+test_air_null_ceiling_fails if rules_of(with_changes({"flight": {"ceiling_m": null}})) == {"IN-AIR-1"}
+
+test_air_yellow_null_permitted_ceiling_fails if {
+	rules_of(object.union(yellow, {"authorisation": {"ceiling_m": null}})) == {"IN-AIR-1"}
+}
 
 test_air_unknown_zone_fails if rules_of(with_changes({"flight": {"zone": "BLUE"}})) == {"IN-AIR-1"}
 

@@ -9,14 +9,15 @@
 # policies/s2/compliance/, so a rule can change without an ontology migration and one
 # record serves every country. Design: docs/compliance-record.md.
 #
-# This is C0: the record and the actions that enter it. The pre-flight gate
-# (authoriseFlight) is C1, and closing a flight from telemetry is C2.
+# C0 is the record and the actions that enter it. C1 adds planning a flight and the
+# pre-flight gate, authoriseFlight, decided by policies/s2/compliance/authorise.rego.
+# Closing a flight from telemetry is C2.
 #
 # Apply it to a running S2 engine (needs core-fleet and drone-engineering first):
 #   make apply-compliance
 
 name: flight-compliance
-version: 0.1.0
+version: 0.2.0
 description: Registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
 requires: [core-fleet, drone-engineering]
 
@@ -135,6 +136,12 @@ object_types:
       - {api_name: plannedStart, display_name: Planned start, data_type: timestamp, is_required: true}
       - {api_name: plannedEnd, display_name: Planned end, data_type: timestamp, is_required: true}
       - {api_name: plannedCeilingM, display_name: Planned ceiling, data_type: double, unit: m AGL, is_required: true}
+      # The zone the planner read from the official airspace map. Checking it against the
+      # map is not done yet: the record holds what the planner declared.
+      - api_name: plannedZone
+        display_name: Planned zone
+        data_type: string
+        constraints: {enum: [GREEN, YELLOW, RED]}
       - {api_name: takeoffAt, display_name: Take-off, data_type: timestamp}
       - {api_name: landedAt, display_name: Landed, data_type: timestamp}
       - {api_name: maxAltitudeM, display_name: Highest altitude flown, data_type: double, unit: m AGL}
@@ -530,3 +537,114 @@ action_types:
         target: "{{ params.maintenanceId }}"
         link_type: maintains
         link_target: "{{ params.droneId }}"
+
+  # --- C1: planning a flight, and the pre-flight gate --------------------------------
+
+  - api_name: planFlight
+    display_name: Plan flight
+    description: Plan a flight with its aircraft, pilot and the build it will fly. It starts PLANNED.
+    target_object_type: Flight
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [flightId, purpose, commercial, plannedStart, plannedEnd, plannedCeilingM, plannedZone, droneId, pilotId, buildId]
+      properties:
+        flightId: {type: string, minLength: 1}
+        purpose: {type: string, minLength: 1}
+        commercial: {type: boolean}
+        plannedStart: {type: string, format: date-time}
+        plannedEnd: {type: string, format: date-time}
+        plannedCeilingM: {type: number, minimum: 0}
+        plannedZone: {enum: [GREEN, YELLOW, RED]}
+        droneId: {type: string, minLength: 1}
+        pilotId: {type: string, minLength: 1}
+        buildId: {type: string, minLength: 1}
+    edits:
+      - op: create_object
+        object_type: Flight
+        target: "{{ params.flightId }}"
+        assign:
+          purpose: "{{ params.purpose }}"
+          commercial: "{{ params.commercial }}"
+          status: PLANNED
+          plannedStart: "{{ params.plannedStart }}"
+          plannedEnd: "{{ params.plannedEnd }}"
+          plannedCeilingM: "{{ params.plannedCeilingM }}"
+          plannedZone: "{{ params.plannedZone }}"
+      - op: create_link
+        object_type: Flight
+        target: "{{ params.flightId }}"
+        link_type: flownBy
+        link_target: "{{ params.droneId }}"
+      - op: create_link
+        object_type: Flight
+        target: "{{ params.flightId }}"
+        link_type: pilotedBy
+        link_target: "{{ params.pilotId }}"
+      - op: create_link
+        object_type: Flight
+        target: "{{ params.flightId }}"
+        link_type: flewBuild
+        link_target: "{{ params.buildId }}"
+
+  - api_name: attachAuthorisation
+    display_name: Attach authorisation
+    description: Name the airspace permission a planned yellow- or red-zone flight flies under.
+    target_object_type: Flight
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [flightId, authorisationId]
+      properties:
+        flightId: {type: string, minLength: 1}
+        authorisationId: {type: string, minLength: 1}
+    edits:
+      - op: create_link
+        object_type: Flight
+        target: "{{ params.flightId }}"
+        link_type: authorisedBy
+        link_target: "{{ params.authorisationId }}"
+
+  # The gate. It changes only the flight's status: a record, not a control. Nothing here
+  # arms, blocks or commands an aircraft. The policy reads the record itself, through
+  # policy_context, so the requester supplies keys, never evidence. A refusal changes
+  # nothing and is written to the audit chain with every unmet rule named.
+  - api_name: authoriseFlight
+    display_name: Authorise flight
+    description: Check a planned flight against the regulatory profile and, if every rule holds, mark it AUTHORISED.
+    target_object_type: Flight
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [flightId, droneId, pilotId]
+      properties:
+        flightId: {type: string, minLength: 1}
+        droneId: {type: string, minLength: 1}
+        pilotId: {type: string, minLength: 1}
+    edits:
+      - op: modify_object
+        object_type: Flight
+        target: "{{ params.flightId }}"
+        assign:
+          status: AUTHORISED
+          statusNote: Every rule in the active regulatory profile held when authorised.
+    policy_path: s2/compliance/authorise
+    policy_context:
+      flight:
+        object_type: Flight
+        key: "{{ params.flightId }}"
+        links: [flownBy, pilotedBy]
+        follow: {flewBuild: [], authorisedBy: []}
+      drone:
+        object_type: CommercialDrone
+        key: "{{ params.droneId }}"
+        follow:
+          registrations: []
+          typeCertificates: []
+          insurancePolicies: []
+          maintenanceRecords: []
+          subsystems: [anomalies]
+      pilot:
+        object_type: RemotePilot
+        key: "{{ params.pilotId }}"
+        follow: {pilotCertificates: []}
