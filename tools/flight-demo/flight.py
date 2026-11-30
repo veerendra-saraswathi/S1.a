@@ -20,12 +20,19 @@ Everything here is demonstration data for a dev stack: the numbers are made up. 
 needs core-fleet (`make seed` in S2), drone-engineering (`make seed` here), the
 flight-compliance pack (`make apply-compliance`) and the policies (`make install-policy`).
 Running it again skips what exists; a flight already authorised is refused as such.
+
+    uv run tools/flight-demo/flight.py --flight FLT-DEMO-0002 --ceiling 25
+
+plans another flight for DRN-0002 with the same record, starting now, for an hour, with
+the ceiling given, and authorises it: ready to fly in SITL (`make sitl-gw
+SITL_VEHICLE=DRN-0002`, `make sitl-fly`) and close from telemetry (`make close-flight`).
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -148,16 +155,18 @@ def reasons(response: httpx.Response) -> list[str]:
     return (detail.get("reasons") if isinstance(detail, dict) else None) or [response.text[:200]]
 
 
-def authorise(stack: Stack, attempt: str) -> bool:
+def authorise(stack: Stack, attempt: str, flight: str = FLIGHT) -> bool:
     response = stack.client.post(
-        "/v1/actions/authoriseFlight/apply", json={"parameters": AUTHORISE}, headers=stack.headers("operator")
+        "/v1/actions/authoriseFlight/apply",
+        json={"parameters": {**AUTHORISE, "flightId": flight}},
+        headers=stack.headers("operator"),
     )
     if response.status_code == 200:
-        print(f"\n{attempt}: {FLIGHT} AUTHORISED")
+        print(f"\n{attempt}: {flight} AUTHORISED")
         return True
     if response.status_code != 403:
         sys.exit(f"authoriseFlight -> {response.status_code}\n{response.text}")
-    print(f"\n{attempt}: {FLIGHT} refused")
+    print(f"\n{attempt}: {flight} refused")
     for reason in reasons(response):
         print(f"  - {reason}")
     return False
@@ -168,8 +177,28 @@ def main() -> None:
     parser.add_argument("--api", default="http://localhost:8000")
     parser.add_argument("--token-url", default="http://localhost:8080/realms/s2/protocol/openid-connect/token")
     parser.add_argument("--client-id", default="s2-cli")
+    parser.add_argument("--flight", help="plan and authorise another flight for DRN-0002, starting now")
+    parser.add_argument("--ceiling", type=float, default=60, help="its ceiling, m above take-off (default 60)")
     args = parser.parse_args()
     stack = Stack(args.api, args.token_url, args.client_id)
+
+    if args.flight:
+        # From now: a sortie launched straight after takes at least half a minute to arm.
+        # Back-dating the window would reach into a sortie the drone just flew.
+        now = datetime.now(UTC).replace(microsecond=0)
+        plan = {
+            **PLAN,
+            "flightId": args.flight,
+            "purpose": "SITL sortie",
+            "plannedStart": now.isoformat().replace("+00:00", "Z"),
+            "plannedEnd": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            "plannedCeilingM": args.ceiling,
+        }
+        print(f"Plan {args.flight}: {DRONE}, {plan['plannedStart']} to {plan['plannedEnd']}, ceiling {args.ceiling} m")
+        stack.act("planFlight", plan)
+        if not authorise(stack, "Request", args.flight):
+            sys.exit("refused: run `make flight-demo` first, which completes DRN-0002's record")
+        return
 
     print(f"Plan {FLIGHT}: {PLAN['purpose']}, {DRONE}, {PLAN['plannedZone'].lower()} zone, {PLAN['plannedCeilingM']} m")
     stack.act("registerPilot", EVIDENCE[0][1])

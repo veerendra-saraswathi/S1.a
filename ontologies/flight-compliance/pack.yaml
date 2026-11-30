@@ -11,13 +11,14 @@
 #
 # C0 is the record and the actions that enter it. C1 adds planning a flight and the
 # pre-flight gate, authoriseFlight, decided by policies/s2/compliance/authorise.rego.
-# Closing a flight from telemetry is C2.
+# C2 closes a flight from telemetry: closeFlight, or closeFlightWithExceedance, which
+# also records the Occurrence. policies/s2/compliance/close.rego decides which applies.
 #
 # Apply it to a running S2 engine (needs core-fleet and drone-engineering first):
 #   make apply-compliance
 
 name: flight-compliance
-version: 0.2.0
+version: 0.3.0
 description: Registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
 requires: [core-fleet, drone-engineering]
 
@@ -648,3 +649,77 @@ action_types:
         object_type: RemotePilot
         key: "{{ params.pilotId }}"
         follow: {pilotCertificates: []}
+
+  # --- C2: closing a flight from telemetry ------------------------------------------
+  #
+  # tools/close-flight reads the drone's telemetry and supplies when the flight took off
+  # and landed and how high it went. The policy compares those with what was planned and
+  # authorised. A flight that stayed inside closes with closeFlight. One that went above
+  # its ceiling or outside its window can only close with closeFlightWithExceedance,
+  # which records the Occurrence in the same transaction: no exceedance closes quietly.
+
+  - api_name: closeFlight
+    display_name: Close flight
+    description: Record a flight as flown, inside its authorisation, from its telemetry.
+    target_object_type: Flight
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [flightId, takeoffAt, landedAt, maxAltitudeM]
+      properties:
+        flightId: {type: string, minLength: 1}
+        takeoffAt: {type: string, format: date-time}
+        landedAt: {type: string, format: date-time}
+        maxAltitudeM: {type: number, minimum: 0}
+    edits:
+      - op: modify_object
+        object_type: Flight
+        target: "{{ params.flightId }}"
+        assign:
+          status: FLOWN
+          takeoffAt: "{{ params.takeoffAt }}"
+          landedAt: "{{ params.landedAt }}"
+          maxAltitudeM: "{{ params.maxAltitudeM }}"
+          statusNote: Closed from telemetry, inside its authorisation.
+    policy_path: s2/compliance/close
+
+  - api_name: closeFlightWithExceedance
+    display_name: Close flight with exceedance
+    description: Record a flight as flown that went outside its authorisation, and the Occurrence that records it.
+    target_object_type: Flight
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [flightId, takeoffAt, landedAt, maxAltitudeM, occurrenceId, occurredAt, summary, severity]
+      properties:
+        flightId: {type: string, minLength: 1}
+        takeoffAt: {type: string, format: date-time}
+        landedAt: {type: string, format: date-time}
+        maxAltitudeM: {type: number, minimum: 0}
+        occurrenceId: {type: string, minLength: 1}
+        occurredAt: {type: string, format: date-time}
+        summary: {type: string, minLength: 1}
+        severity: {enum: [OBSERVATION, INCIDENT, SERIOUS_INCIDENT, ACCIDENT]}
+    edits:
+      - op: modify_object
+        object_type: Flight
+        target: "{{ params.flightId }}"
+        assign:
+          status: FLOWN
+          takeoffAt: "{{ params.takeoffAt }}"
+          landedAt: "{{ params.landedAt }}"
+          maxAltitudeM: "{{ params.maxAltitudeM }}"
+          statusNote: Closed from telemetry. It went outside its authorisation; see its occurrence.
+      - op: create_object
+        object_type: Occurrence
+        target: "{{ params.occurrenceId }}"
+        assign:
+          summary: "{{ params.summary }}"
+          severity: "{{ params.severity }}"
+          occurredAt: "{{ params.occurredAt }}"
+      - op: create_link
+        object_type: Occurrence
+        target: "{{ params.occurrenceId }}"
+        link_type: occurredOn
+        link_target: "{{ params.flightId }}"
+    policy_path: s2/compliance/close

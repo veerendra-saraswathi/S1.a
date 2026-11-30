@@ -1,0 +1,137 @@
+# Run with:  make test-compliance
+package s2.compliance.close_test
+
+import rego.v1
+
+import data.s2.compliance.close
+
+operator := {"id": "u-operator", "type": "user", "roles": ["operator"], "tenant_id": "t1"}
+
+flight := {
+	"object_type": "Flight",
+	"primary_key": "FLT-0002",
+	"properties": {
+		"flightId": "FLT-0002",
+		"status": "AUTHORISED",
+		"plannedStart": "2026-12-15T04:30:00Z",
+		"plannedEnd": "2026-12-15T06:00:00Z",
+		"plannedCeilingM": 60,
+	},
+}
+
+flown := {
+	"flightId": "FLT-0002",
+	"takeoffAt": "2026-12-15T04:41:10Z",
+	"landedAt": "2026-12-15T04:44:30Z",
+	"maxAltitudeM": 30.2,
+}
+
+occurrence := {
+	"occurrenceId": "OCC-FLT-0002-1",
+	"occurredAt": "2026-12-15T04:42:00Z",
+	"summary": "Above the authorised ceiling",
+	"severity": "INCIDENT",
+}
+
+request(action, params, target) := {
+	"stage": "request",
+	"actor": operator,
+	"requested_by": operator.id,
+	"requested_on_behalf_of": null,
+	"action": {"api_name": action, "version": 1, "requires_approval": false, "agent_access": "none"},
+	"parameters": params,
+	"target": target,
+	"context": {},
+}
+
+closing(params) := request("closeFlight", params, flight)
+
+closing_with_occurrence(params) := request("closeFlightWithExceedance", object.union(params, occurrence), flight)
+
+refused(i) := {r | some r in close.deny with input as i}
+
+# --- inside its authorisation -----------------------------------------------------
+
+test_inside_closes_plainly if close.allow with input as closing(flown)
+
+test_inside_may_not_claim_an_exceedance if {
+	i := closing_with_occurrence(flown)
+	not close.allow with input as i
+	"it stayed inside its authorisation; close it with closeFlight" in refused(i)
+}
+
+test_at_the_ceiling_is_inside if close.allow with input as closing(object.union(flown, {"maxAltitudeM": 60}))
+
+# --- outside it ---------------------------------------------------------------------
+
+test_above_the_ceiling_must_record_an_occurrence if {
+	high := object.union(flown, {"maxAltitudeM": 72.5})
+	not close.allow with input as closing(high)
+	some r in refused(closing(high))
+	contains(r, "must close with closeFlightWithExceedance")
+	contains(r, "it reached 72.5 m against a ceiling of 60 m")
+	close.allow with input as closing_with_occurrence(high)
+}
+
+test_taking_off_early_must_record_an_occurrence if {
+	early := object.union(flown, {"takeoffAt": "2026-12-15T04:20:00Z"})
+	not close.allow with input as closing(early)
+	close.allow with input as closing_with_occurrence(early)
+}
+
+test_landing_late_must_record_an_occurrence if {
+	late := object.union(flown, {"landedAt": "2026-12-15T06:05:00Z"})
+	not close.allow with input as closing(late)
+	close.allow with input as closing_with_occurrence(late)
+}
+
+# Nothing closes clean on an unknown plan.
+test_no_ceiling_on_record_counts_as_exceeded if {
+	f := json.remove(flight, ["properties/plannedCeilingM"])
+	not close.allow with input as request("closeFlight", flown, f)
+	close.allow with input as request("closeFlightWithExceedance", object.union(flown, occurrence), f)
+}
+
+test_a_null_ceiling_counts_as_exceeded if {
+	f := object.union(flight, {"properties": {"plannedCeilingM": null}})
+	not close.allow with input as request("closeFlight", flown, f)
+}
+
+test_an_unreadable_window_counts_as_exceeded if {
+	f := object.union(flight, {"properties": {"plannedStart": "this morning"}})
+	not close.allow with input as request("closeFlight", flown, f)
+}
+
+# --- the flight, and what was flown --------------------------------------------------
+
+test_only_an_authorised_flight_closes if {
+	f := object.union(flight, {"properties": {"status": "PLANNED"}})
+	i := request("closeFlight", flown, f)
+	not close.allow with input as i
+	"only an AUTHORISED flight can be closed; this one is PLANNED" in refused(i)
+}
+
+test_a_flown_flight_does_not_close_twice if {
+	f := object.union(flight, {"properties": {"status": "FLOWN"}})
+	not close.allow with input as request("closeFlight", flown, f)
+}
+
+test_a_missing_flight_is_refused if {
+	i := request("closeFlight", flown, null)
+	not close.allow with input as i
+	"the flight does not exist" in refused(i)
+}
+
+test_landing_before_take_off_is_refused if {
+	not close.allow with input as closing(object.union(flown, {"landedAt": "2026-12-15T04:40:00Z"}))
+}
+
+test_a_missing_height_is_refused if {
+	not close.allow with input as closing(json.remove(flown, ["maxAltitudeM"]))
+	not close.allow with input as closing_with_occurrence(json.remove(flown, ["maxAltitudeM"]))
+}
+
+test_another_action_is_refused if {
+	i := request("authoriseFlight", flown, flight)
+	"this policy does not govern that action" in refused(i)
+}

@@ -15,6 +15,7 @@
 #   make test-compliance  the regulatory profile's rule tests (opa, or Docker)
 #   make apply-compliance apply the flight-compliance pack to S2 (after make seed)
 #   make flight-demo      plan a flight: refused, record completed, then authorised
+#   make close-flight FLIGHT=...  close an authorised flight from its telemetry
 #   make gate        walk a build through the gate, from record to bench pass
 #   make bench       end-to-end latency per hop at increasing load (needs S2 up)
 #   make soak        one load for an hour, judged a minute at a time (DRONES=100 MINUTES=60)
@@ -71,7 +72,7 @@ REPORT   ?= $(CONNECTORS)/examples/TR-HILS-0058.json
 RECORD   ?= $(CONNECTORS)/examples/BLD-FC-2026.11.4.json
 
 .DEFAULT_GOAL := help
-.PHONY: help soak test test-gateway test-gateway-linux test-connectors check-contract test-policy test-compliance install-policy apply-compliance flight-demo build build-can run run-dry \
+.PHONY: help soak test test-gateway test-gateway-linux test-connectors check-contract test-policy test-compliance install-policy apply-compliance flight-demo close-flight build build-can run run-dry \
         sim sitl-image sitl sitl-gw sitl-fly sitl-stop sitl-fleet sitl-fleet-gw sitl-fleet-fly sitl-fleet-stop pipeline pipeline-dry can-dry can-run can-golden bench bench-go seed seed-dry submit-bench submit-bench-dry submit-build submit-build-dry gate \
         golden lint fmt clean
 
@@ -114,11 +115,15 @@ apply-compliance:  ## apply the flight-compliance pack to a running S2 (after ma
 flight-demo:  ## plan a flight, see the pre-flight gate refuse it, complete its record, see it authorised
 	uv run tools/flight-demo/flight.py
 
+close-flight:  ## close an authorised flight from its telemetry: make close-flight FLIGHT=FLT-DEMO-0002
+	@test -n "$(FLIGHT)" || { echo "set FLIGHT, e.g. make close-flight FLIGHT=FLT-DEMO-0002"; exit 1; }
+	uv run tools/close-flight/close.py $(FLIGHT)
+
 install-policy:  ## copy the build gate's policy and the regulatory profile into the S2 checkout, where S2's OPA serves them
 	@test -d $(S2_DIR)/policies/s2/actions || { echo "no S2 checkout at $(S2_DIR); set S2_DIR"; exit 1; }
 	cp $(POLICY) $(S2_DIR)/policies/s2/actions/
 	mkdir -p $(S2_DIR)/policies/s2/compliance
-	cp $(COMPLIANCE)/india.rego $(COMPLIANCE)/profile.rego $(COMPLIANCE)/authorise.rego $(S2_DIR)/policies/s2/compliance/
+	cp $(COMPLIANCE)/india.rego $(COMPLIANCE)/profile.rego $(COMPLIANCE)/authorise.rego $(COMPLIANCE)/close.rego $(S2_DIR)/policies/s2/compliance/
 	@echo "installed. S2's OPA reloads on save; if a gate request is denied with no reason, docker restart s2-opa"
 
 build:  ## compile the MAVLink gateway to bin/mavlink-gateway

@@ -60,7 +60,7 @@ Link names are the pack's (`ontologies/flight-compliance/pack.yaml`); each has a
 | `PilotCertificate` | A remote pilot certificate (RPC) | `certificateNo`, `categories`, `issuedBy` (the training organisation), `validUntil` |
 | `InsurancePolicy` | Third-party liability cover | `policyNo`, `insurer`, `coverAmount`, `validFrom`, `validUntil` |
 | `FlightAuthorisation` | Permission for an area and time | `zone` (GREEN, YELLOW, RED), `permissionRef` (the official portal's reference), `area` (geoshape), `ceilingM`, `windowStart`, `windowEnd`, `status` |
-| `Flight` | One flight, as flown | `flightId`, `takeoffAt`, `landedAt`, `maxAltitudeM`, `status`, and the track from telemetry |
+| `Flight` | One flight, from plan to landing | `flightId`, `plannedStart`, `plannedEnd`, `plannedCeilingM`, `plannedZone`, `takeoffAt`, `landedAt`, `maxAltitudeM`, `status`. The track is still to come |
 | `MaintenanceRecord` | Work done on an aircraft | `kind`, `doneOn`, `doneBy`, `flightHoursAt` |
 | `Occurrence` | An incident or accident | `severity`, `occurredAt`, `reportedToRegulatorOn`, `summary` |
 
@@ -75,11 +75,11 @@ Every change goes through a governed action, with the same rules S2 applies ever
 | `recordRegistration`, `recordTypeCertificate`, `recordPilotCertificate`, `recordInsurance` | compliance officer | a second person, so no one person both enters and checks a certificate |
 | `requestFlightAuthorisation`, `recordPermissionGranted` | operations | none; the permission itself comes from the official portal |
 | `authoriseFlight` | pilot or operations | the policy decides. Agents may not request it |
-| `closeFlight` | operations, from telemetry | none. It compares the track with the authorised area and ceiling, and raises an `Occurrence` for any exceedance |
+| `closeFlight`, `closeFlightWithExceedance` | operations, from telemetry (`tools/close-flight`) | none. The policy compares what was flown with the authorised ceiling and window; an exceedance can only close with the action that records its `Occurrence` |
 | `reportOccurrence`, `recordOccurrenceReported` | anyone / compliance officer | none / none |
 | `recordMaintenance` | maintenance | none; it closes the `WorkOrder` it names |
 
-C0 ships the actions that build the record: `recordRegistration`, `recordTypeCertificate`, `certifyAircraft`, `registerPilot`, `recordPilotCertificate`, `recordInsurance`, `coverAircraft`, `requestFlightAuthorisation`, `recordPermissionGranted` and `recordMaintenance`. Every action that enters a certificate, registration, policy or granted permission needs a second person. C1 adds `planFlight`, `attachAuthorisation` and `authoriseFlight`. `closeFlight` and the `Occurrence` actions come with C2.
+C0 ships the actions that build the record: `recordRegistration`, `recordTypeCertificate`, `certifyAircraft`, `registerPilot`, `recordPilotCertificate`, `recordInsurance`, `coverAircraft`, `requestFlightAuthorisation`, `recordPermissionGranted` and `recordMaintenance`. Every action that enters a certificate, registration, policy or granted permission needs a second person. C1 adds `planFlight`, `attachAuthorisation` and `authoriseFlight`. C2 adds `closeFlight` and `closeFlightWithExceedance`. Reporting an occurrence by hand, and recording that it was reported to the authority, come later.
 
 Reading `pii`-marked fields needs a `marking:pii` role. No dev-realm user holds it yet, so in the dev stack a pilot reads back without a name. Granting it to a compliance-officer role needs a change to S2's dev realm, and is still to do.
 
@@ -99,6 +99,18 @@ Two things the gate takes on trust for now, both written on the record:
 - **The area.** Whether the flight's area lies inside its permission is a geometry question for PostGIS, which the gate does not ask yet. Unknown counts as not passed, so yellow- and red-zone flights are refused until it does. Green-zone flights can be authorised.
 
 `make flight-demo` walks one flight through: a commercial green-zone survey is refused under six rules, the evidence is entered (each certificate approved by a second person, the build cleared through the build gate), and the second request is authorised. Both decisions are in the audit chain.
+
+### Closing a flight from telemetry (C2)
+
+`tools/close-flight` (`make close-flight FLIGHT=...`) closes an `AUTHORISED` flight from its drone's telemetry. It reads two series from S2, height above the take-off point (`relativeAltitude`, the MAVLink gateway's `rel_alt_m`) and `armed`, from half an hour before the planned window to half an hour after. It splits them into sorties wherever the drone was back on the ground. It keeps the sorties that overlap the window and that no other closed flight of the same drone already holds: one sortie, one flight. It refuses to close a flight it can't see, meaning no height above 1 m, or height without the motors armed.
+
+From the kept sorties it takes the take-off and landing times and the most height gained, and asks S2 to close the flight. `policies/s2/compliance/close.rego` compares them with the plan. Going above the ceiling, or taking off before or landing after the window, is an exceedance, and so is a plan it can't read. A flight with an exceedance can only close with `closeFlightWithExceedance`, which records the `Occurrence` in the same transaction. A flight without one can only close with `closeFlight`. No exceedance closes quietly.
+
+Limits, written on the record:
+
+- **Height is measured above the take-off point**, not above the ground under the aircraft. Over flat ground they agree; over a slope or a building they don't.
+- **The numbers come from the closer.** It runs with an operator's credentials, and the policy judges the numbers it's given. A service identity for it, and S2 computing the figures itself, come later.
+- **No track yet.** S2 stores positions but serves no endpoint for reading them, so the flight records times and height, not its path. The area check that yellow and red zones need waits for the same thing.
 ## The regulatory profile
 
 ```
@@ -156,7 +168,7 @@ Before the first rule is marked `CONFIRMED`, a person qualified in Indian aviati
 |---|---|---|
 | C0 | The `flight-compliance` pack and the India profile, every regulatory rule `TO_CONFIRM` with its source | Done 2026-11-30. `make apply-compliance` applies the pack to a live S2 (31 definitions, unchanged on a second apply), and `make test-compliance` passes 43 tests, a passing and a failing case for every rule. S2's OPA serves the profile and refuses an empty case under all seven rules |
 | C1 | `authoriseFlight` behind the profile | Done 2026-11-30, green zone only. `make flight-demo` on the Compose stack: refused under IN-REG-1, IN-TC-1, IN-RPC-1, IN-INS-1, IN-SW-1 and IN-MX-1, then authorised once the record was complete. The refusal is in the audit chain with its reasons, and the chain verifies. 73 policy tests. Still to do: the `marking:pii` role, and the area check in PostGIS that yellow and red zones need |
-| C2 | `closeFlight` from telemetry | A SITL sortie closes into a `Flight` with its track. A sortie flown above its ceiling raises an `Occurrence` |
+| C2 | `closeFlight` from telemetry | Done 2026-11-30, without the track. On the Compose stack, ArduCopter SITL flew as DRN-0002 to 30 m. `FLT-DEMO-0002`, authorised to 25 m, closed with occurrence `OCC-FLT-DEMO-0002-1` ("reached 30.1 m against an authorised ceiling of 25 m"). `FLT-DEMO-0004`, authorised to 60 m, closed plainly. 88 policy tests. Needs S2's core-fleet 0.5.0 for the two series. Still to do: the track, once S2 serves positions |
 | C3 | Workshop views and triage rules | An aircraft's compliance page shows what is valid and what expires next. A triage queue lists insurance and certificates expiring within 30 days |
 | C4 | The evidence bundle | For one flight, an export of every record, document and audit entry that justified it, verifiable offline |
 
