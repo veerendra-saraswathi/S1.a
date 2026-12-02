@@ -5,7 +5,10 @@ import rego.v1
 
 import data.s2.compliance.close
 
-operator := {"id": "u-operator", "type": "user", "roles": ["operator"], "tenant_id": "t1"}
+# The closer's service account: flight-closer, and no operator role.
+closer := {"id": "svc-s1a-closer", "type": "service", "roles": ["viewer", "marking:internal", "flight-closer"], "tenant_id": "t1"}
+
+operator := {"id": "u-operator", "type": "user", "roles": ["operator", "viewer", "marking:internal"], "tenant_id": "t1"}
 
 flight := {
 	"object_type": "Flight",
@@ -48,8 +51,8 @@ request(action, params, target) := request_with(action, params, target, track(nu
 
 request_with(action, params, target, t) := {
 	"stage": "request",
-	"actor": operator,
-	"requested_by": operator.id,
+	"actor": closer,
+	"requested_by": closer.id,
 	"requested_on_behalf_of": null,
 	"action": {"api_name": action, "version": 1, "requires_approval": false, "agent_access": "none"},
 	"parameters": params,
@@ -147,6 +150,45 @@ test_a_missing_height_is_refused if {
 test_another_action_is_refused if {
 	i := request("authoriseFlight", flown, flight)
 	"this policy does not govern that action" in refused(i)
+}
+
+# --- who closes ------------------------------------------------------------------------
+
+as_actor(i, actor) := object.union(i, {"actor": actor, "requested_by": actor.id})
+
+recording := {
+	"flightId": "FLT-0002", "trackId": "TRK-FLT-0002", "path": {"type": "LineString", "coordinates": []},
+	"pointCount": 2, "firstAt": "2026-12-15T04:41:10Z", "lastAt": "2026-12-15T04:44:30Z",
+}
+
+track_target := {"object_type": "FlightTrack", "primary_key": "TRK-FLT-0002", "properties": {}}
+
+test_the_closer_records_a_track if close.allow with input as request("recordTrack", recording, track_target)
+
+test_a_person_may_not_close_a_flight_by_hand if {
+	i := as_actor(closing(flown), operator)
+	not close.allow with input as i
+	"only the flight closer may run closeFlight: a flight closes from its telemetry" in refused(i)
+}
+
+test_a_person_may_not_record_a_track if {
+	i := as_actor(request("recordTrack", recording, track_target), operator)
+	"only the flight closer may run recordTrack: a flight closes from its telemetry" in refused(i)
+}
+
+test_a_person_may_not_record_an_exceedance_for_the_closer if {
+	i := as_actor(request("closeFlightWithExceedance", object.union(flown, object.union(occurrence, {"maxAltitudeM": 75})), flight), operator)
+	"only the flight closer may run closeFlightWithExceedance: a flight closes from its telemetry" in refused(i)
+}
+
+test_a_service_without_the_role_may_not_close if {
+	other := {"id": "svc-other", "type": "service", "roles": ["operator", "viewer"], "tenant_id": "t1"}
+	"only the flight closer may run closeFlight: a flight closes from its telemetry" in refused(as_actor(closing(flown), other))
+}
+
+test_an_agent_holding_the_role_still_only_proposes if {
+	agent := {"id": "svc-agent", "type": "agent", "roles": ["flight-closer"], "tenant_id": "t1"}
+	"agents may only propose actions that require human approval" in refused(as_actor(closing(flown), agent))
 }
 
 # --- its area ------------------------------------------------------------------------

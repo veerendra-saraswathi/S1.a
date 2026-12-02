@@ -20,6 +20,11 @@ take-off to landing, as a FlightTrack. If the flight has a planned area, the clo
 checks the track against it to choose the action and describe the occurrence; S2's
 policy asks PostGIS the same question and refuses the wrong action.
 
+It signs in as its own service account (Keycloak client s1a-closer, secret from
+S1A_CLOSER_SECRET), not as a person: only that account holds flight-closer, the one role
+S2's policy lets record a track or close a flight. The audit chain shows the closer, a
+service, as the one who closed it.
+
 It refuses to close a flight it cannot see: no telemetry above 1 m in the window, height
 without the motors ever armed, or fewer than two positions while airborne.
 """
@@ -27,6 +32,7 @@ without the motors ever armed, or fewer than two positions while airborne.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
@@ -69,14 +75,20 @@ def iso(t: datetime) -> str:
 
 
 class S2:
-    def __init__(self, api: str, token_url: str, client_id: str, user: str) -> None:
+    def __init__(self, api: str, token_url: str, client_id: str, secret: str) -> None:
+        # The closer's own service account (client credentials), not a person's: it holds
+        # flight-closer, which alone may record a track and close a flight, and no
+        # operator role, so it can request nothing else.
         response = httpx.post(
             token_url,
-            data={"grant_type": "password", "client_id": client_id, "username": user, "password": f"{user}-dev"},
+            data={"grant_type": "client_credentials", "client_id": client_id, "client_secret": secret},
             timeout=10,
         )
         if response.status_code != 200:
-            sys.exit(f"no token for '{user}' from {token_url}: {response.status_code} {response.text[:200]}")
+            sys.exit(
+                f"no token for client '{client_id}' from {token_url}: {response.status_code} {response.text[:200]}\n"
+                "On a stack created before the closer had its own identity, run `make dev-closer-client` in S2."
+            )
         self.client = httpx.Client(
             base_url=api, timeout=30, headers={"Authorization": f"Bearer {response.json()['access_token']}"}
         )
@@ -123,10 +135,12 @@ def main() -> None:
     parser.add_argument("flight")
     parser.add_argument("--api", default="http://localhost:8000")
     parser.add_argument("--token-url", default="http://localhost:8080/realms/s2/protocol/openid-connect/token")
-    parser.add_argument("--client-id", default="s2-cli")
-    parser.add_argument("--user", default="operator")
+    parser.add_argument("--client-id", default="s1a-closer", help="the closer's Keycloak client (service account)")
     args = parser.parse_args()
-    s2 = S2(args.api, args.token_url, args.client_id, args.user)
+    # The secret comes from the environment, never the command line; the default is the
+    # Compose stack's (S2's keycloak-clients/s1a-closer.json).
+    secret = os.environ.get("S1A_CLOSER_SECRET", "s1a-closer-dev-secret")
+    s2 = S2(args.api, args.token_url, args.client_id, secret)
 
     plan = s2.get(f"/v1/objects/Flight/{args.flight}")["properties"]
     if plan.get("status") != "AUTHORISED":

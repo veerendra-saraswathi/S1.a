@@ -16,12 +16,14 @@
 # also records the Occurrence. policies/s2/compliance/close.rego decides which applies.
 # 0.4.0 adds areas: a flight's planned area must lie inside its permit (checked in PostGIS
 # at authorisation), and its track inside its planned area (checked at closing).
+# 0.6.0 gives the closer its own identity: recordTrack, closeFlight and
+# closeFlightWithExceedance are S1.a's flight closer's alone (flight-closer, close.rego).
 #
 # Apply it to a running S2 engine (needs core-fleet and drone-engineering first):
 #   make apply-compliance
 
 name: flight-compliance
-version: 0.5.0
+version: 0.6.0
 description: Registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
 requires: [core-fleet, drone-engineering]
 
@@ -707,6 +709,7 @@ action_types:
         pointCount: {type: integer, minimum: 2}
         firstAt: {type: string, format: date-time}
         lastAt: {type: string, format: date-time}
+    policy_path: s2/compliance/close  # the closer's alone
     edits:
       - op: create_object
         object_type: FlightTrack
