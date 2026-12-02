@@ -18,12 +18,15 @@
 # at authorisation), and its track inside its planned area (checked at closing).
 # 0.6.0 gives the closer its own identity: recordTrack, closeFlight and
 # closeFlightWithExceedance are S1.a's flight closer's alone (flight-closer, close.rego).
+# 0.7.0 has S2 compute the figures: both close actions name the drone, and their policy
+# context asks S2 for its height above take-off over the claimed flight and the two minutes
+# either side. close.rego judges on S2's figures, and refuses the closer's if they differ.
 #
 # Apply it to a running S2 engine (needs core-fleet and drone-engineering first):
 #   make apply-compliance
 
 name: flight-compliance
-version: 0.6.0
+version: 0.7.0
 description: Registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
 requires: [core-fleet, drone-engineering]
 
@@ -732,9 +735,10 @@ action_types:
     parameters:
       type: object
       additionalProperties: false
-      required: [flightId, trackId, takeoffAt, landedAt, maxAltitudeM]
+      required: [flightId, droneId, trackId, takeoffAt, landedAt, maxAltitudeM]
       properties:
         flightId: {type: string, minLength: 1}
+        droneId: {type: string, minLength: 1}
         trackId: {type: string, minLength: 1}
         takeoffAt: {type: string, format: date-time}
         landedAt: {type: string, format: date-time}
@@ -760,6 +764,17 @@ action_types:
       flight:
         object_type: Flight
         key: "{{ params.flightId }}"
+        links: [flownBy]
+      # The drone's height above take-off, as S2's telemetry holds it: over the flight as
+      # claimed, and the two minutes before take-off and after landing. 0.001 s keeps the
+      # landing point out of the window after it (the closer sends milliseconds).
+      drone:
+        object_type: CommercialDrone
+        key: "{{ params.droneId }}"
+        series:
+          flown: {property: relativeAltitude, start: "{{ params.takeoffAt }}", end: "{{ params.landedAt }}", end_offset_s: 1, above: 1.0}
+          before: {property: relativeAltitude, start: "{{ params.takeoffAt }}", end: "{{ params.takeoffAt }}", start_offset_s: -120, above: 1.0}
+          after: {property: relativeAltitude, start: "{{ params.landedAt }}", end: "{{ params.landedAt }}", start_offset_s: 0.001, end_offset_s: 120, above: 1.0}
 
   - api_name: closeFlightWithExceedance
     display_name: Close flight with exceedance
@@ -768,9 +783,10 @@ action_types:
     parameters:
       type: object
       additionalProperties: false
-      required: [flightId, trackId, takeoffAt, landedAt, maxAltitudeM, occurrenceId, occurredAt, summary, severity]
+      required: [flightId, droneId, trackId, takeoffAt, landedAt, maxAltitudeM, occurrenceId, occurredAt, summary, severity]
       properties:
         flightId: {type: string, minLength: 1}
+        droneId: {type: string, minLength: 1}
         trackId: {type: string, minLength: 1}
         takeoffAt: {type: string, format: date-time}
         landedAt: {type: string, format: date-time}
@@ -812,6 +828,17 @@ action_types:
       flight:
         object_type: Flight
         key: "{{ params.flightId }}"
+        links: [flownBy]
+      # The drone's height above take-off, as S2's telemetry holds it: over the flight as
+      # claimed, and the two minutes before take-off and after landing. 0.001 s keeps the
+      # landing point out of the window after it (the closer sends milliseconds).
+      drone:
+        object_type: CommercialDrone
+        key: "{{ params.droneId }}"
+        series:
+          flown: {property: relativeAltitude, start: "{{ params.takeoffAt }}", end: "{{ params.landedAt }}", end_offset_s: 1, above: 1.0}
+          before: {property: relativeAltitude, start: "{{ params.takeoffAt }}", end: "{{ params.takeoffAt }}", start_offset_s: -120, above: 1.0}
+          after: {property: relativeAltitude, start: "{{ params.landedAt }}", end: "{{ params.landedAt }}", start_offset_s: 0.001, end_offset_s: 120, above: 1.0}
 
 # Work queues for the Workshop's Triage view (C3). A date compares with today + N days,
 # resolved each time the queue is read. Lapsed certificates are not queued: renewing one

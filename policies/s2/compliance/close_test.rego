@@ -24,6 +24,7 @@ flight := {
 
 flown := {
 	"flightId": "FLT-0002",
+	"droneId": "DRN-0002",
 	"trackId": "TRK-FLT-0002",
 	"takeoffAt": "2026-12-15T04:41:10Z",
 	"landedAt": "2026-12-15T04:44:30Z",
@@ -57,8 +58,29 @@ request_with(action, params, target, t) := {
 	"action": {"api_name": action, "version": 1, "requires_approval": false, "agent_access": "none"},
 	"parameters": params,
 	"target": target,
-	"context": {"track": t, "flight": target},
+	"context": {"track": t, "flight": flight_context(target), "drone": seen_by_s2(params)},
 }
+
+# The flight as its policy_context shows it: with the drone it is flown by.
+flight_context(target) := object.union(target, {"links": {"flownBy": ["DRN-0002"]}}) if target != null
+
+flight_context(null) := null
+
+# What S2's telemetry shows by default: exactly what the closer claims.
+seen_by_s2(params) := {
+	"object_type": "CommercialDrone",
+	"primary_key": object.get(params, "droneId", "DRN-0002"),
+	"properties": {},
+	"links": {},
+	"series": {
+		"flown": {"count": 120, "max": object.get(params, "maxAltitudeM", 0), "above": {"threshold": 1, "count": 100, "first_at": object.get(params, "takeoffAt", null), "last_at": object.get(params, "landedAt", null)}},
+		"before": {"count": 60, "max": 0.2, "above": {"threshold": 1, "count": 0, "first_at": null, "last_at": null}},
+		"after": {"count": 60, "max": 0.3, "above": {"threshold": 1, "count": 0, "first_at": null, "last_at": null}},
+	},
+}
+
+# The same request, with S2's telemetry showing `series` instead.
+s2_shows(i, series) := object.union(i, {"context": {"drone": {"series": series}}})
 
 closing(params) := request("closeFlight", params, flight)
 
@@ -228,4 +250,65 @@ test_another_flights_track_is_refused if {
 	i := request_with("closeFlight", flown, flight, t)
 	not close.allow with input as i
 	"the track named is not this flight's" in refused(i)
+}
+
+# --- S2's figures, not the closer's --------------------------------------------------
+
+test_the_ceiling_is_judged_on_s2s_height if {
+	# The closer claims 30.2 m; S2 shows 75 m. Refused as a mismatch, and S2's height is
+	# what the exceedance names.
+	i := s2_shows(closing(flown), {"flown": {"max": 75}})
+	not close.allow with input as i
+	"the closer says it gained at most 30.2 m; S2's telemetry shows 75 m" in refused(i)
+	"it went outside its authorisation, so it must close with closeFlightWithExceedance, which records the occurrence: it reached 75 m against a ceiling of 60 m" in refused(i)
+}
+
+test_a_small_difference_in_height_is_tolerated if {
+	close.allow with input as s2_shows(closing(flown), {"flown": {"max": 30.6}})
+}
+
+test_a_take_off_s2_did_not_see_is_refused if {
+	i := s2_shows(closing(flown), {"flown": {"above": {"first_at": "2026-12-15T04:40:00Z"}}})
+	"the closer says it took off at 2026-12-15T04:41:10Z; S2's telemetry shows 2026-12-15T04:40:00Z" in refused(i)
+}
+
+test_a_landing_s2_did_not_see_is_refused if {
+	i := s2_shows(closing(flown), {"flown": {"above": {"last_at": "2026-12-15T04:44:32Z"}}})
+	"the closer says it landed at 2026-12-15T04:44:30Z; S2's telemetry shows 2026-12-15T04:44:32Z" in refused(i)
+}
+
+test_a_landing_within_a_second_is_tolerated if {
+	close.allow with input as s2_shows(closing(flown), {"flown": {"above": {"last_at": "2026-12-15T04:44:30.900Z"}}})
+}
+
+test_flying_before_the_claimed_take_off_is_refused if {
+	i := s2_shows(closing(flown), {"before": {"above": {"count": 3}}})
+	"S2's telemetry shows the drone airborne in the two minutes before the claimed take-off: the flight began earlier" in refused(i)
+}
+
+test_flying_after_the_claimed_landing_is_refused if {
+	i := s2_shows(closing(flown), {"after": {"above": {"count": 1}}})
+	"S2's telemetry shows the drone airborne in the two minutes after the claimed landing: the flight ended later" in refused(i)
+}
+
+test_no_telemetry_is_refused if {
+	i := s2_shows(closing(flown), {"flown": {"count": 0, "max": null, "above": {"count": 0}}})
+	"S2 holds no telemetry of the drone above 1 m over the flight as claimed: nothing to judge it on" in refused(i)
+}
+
+test_an_unknown_summary_is_refused if {
+	# S2 returns null when it has no telemetry store or cannot read the window.
+	i := object.union(closing(flown), {"context": {"drone": {"series": {"flown": null, "before": null, "after": null}}}})
+	"S2 holds no telemetry of the drone above 1 m over the flight as claimed: nothing to judge it on" in refused(i)
+	not close.allow with input as i
+}
+
+test_another_drone_is_refused if {
+	i := object.union(closing(object.union(flown, {"droneId": "DRN-0009"})), {})
+	"DRN-0009 is not the drone this flight is flown by" in refused(i)
+}
+
+test_a_missing_drone_is_refused if {
+	i := object.union(closing(flown), {"context": {"drone": null}})
+	"DRN-0002 is not the drone this flight is flown by" in refused(i)
 }

@@ -14,6 +14,9 @@ the take-off and landing times and the most height gained, and asks S2 to close 
 flight: with closeFlight if it stayed inside its ceiling and window, with
 closeFlightWithExceedance, which records an Occurrence, if it did not. S2's policy
 (policies/s2/compliance/close.rego) makes the same comparison and refuses the wrong one.
+S2 does not take the closer's word for the figures: it reads the drone's height from its
+own telemetry over the claimed flight and the two minutes either side, judges on that,
+and refuses a close whose take-off, landing or height differ from what it holds.
 
 Before closing it records the flight's track: the drone's reported positions from
 take-off to landing, as a FlightTrack. If the flight has a planned area, the closer
@@ -226,6 +229,7 @@ def main() -> None:
 
     flown = {
         "flightId": args.flight,
+        "droneId": drone,  # S2 reads this drone's telemetry to check the figures below
         "trackId": track_id,
         "takeoffAt": iso(takeoff),
         "landedAt": iso(landed),

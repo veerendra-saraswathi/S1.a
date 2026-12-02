@@ -1,5 +1,16 @@
 # Policy for recordTrack, closeFlight and closeFlightWithExceedance (ontologies/flight-compliance).
 #
+# S2 computes the figures. The closer names the drone, and S2 reads the drone's height above
+# take-off from its own telemetry (policy_context `drone.series`): over the flight as the
+# closer claims it, and the two minutes before take-off and after landing. The flight is
+# judged on S2's figures, and closing is refused when the closer's differ from them:
+#
+#   the drone           not the one the flight is flownBy
+#   take-off, landing   more than 1 s from S2's first and last points above 1 m
+#   most height         more than 0.5 m from S2's maximum over the flight
+#   before, after       airborne in the two minutes either side: the flight was longer
+#   no telemetry        S2 holds none over the flight, or has no telemetry store
+#
 # Only S1.a's flight closer runs them: the caller must hold flight-closer, a role only the
 # closer's service account (Keycloak client s1a-closer) has. A flight closes from its
 # telemetry, so a person cannot record a track or close a flight by hand. The closer holds
@@ -69,14 +80,47 @@ flown_well_formed if {
 	p.maxAltitudeM >= 0
 }
 
+# --- what S2's telemetry shows ------------------------------------------------------
+
+flight_ctx := object.get(input, ["context", "flight"], null)
+
+drone := object.get(input, ["context", "drone"], null)
+
+flown_s2 := object.get(drone, ["series", "flown"], null)
+
+before_s2 := object.get(drone, ["series", "before"], null)
+
+after_s2 := object.get(drone, ["series", "after"], null)
+
+s2_max := flown_s2.max
+
+drone_flew_it if drone.primary_key in object.get(flight_ctx, ["links", "flownBy"], [])
+
+s2_saw_it if flown_s2.above.count > 0
+
+# 1 s, in nanoseconds; 0.5 m.
+time_tolerance_ns := 1000000000
+
+height_tolerance_m := 0.5
+
+takeoff_matches if abs(time.parse_rfc3339_ns(flown_s2.above.first_at) - takeoff_ns) <= time_tolerance_ns
+
+landing_matches if abs(time.parse_rfc3339_ns(flown_s2.above.last_at) - landed_ns) <= time_tolerance_ns
+
+height_matches if abs(s2_max - p.maxAltitudeM) <= height_tolerance_m
+
+grounded_before if before_s2.above.count == 0
+
+grounded_after if after_s2.above.count == 0
+
 # --- what was authorised, and whether it held --------------------------------------
 
 # Each holds only when the plan can be read and the flight stayed inside it. Rego orders
 # null below every number, so each comparison first checks it has numbers.
 within_ceiling if {
 	is_number(plan.plannedCeilingM)
-	is_number(p.maxAltitudeM)
-	p.maxAltitudeM <= plan.plannedCeilingM
+	is_number(s2_max)
+	s2_max <= plan.plannedCeilingM
 }
 
 within_window if {
@@ -99,7 +143,7 @@ within_authorisation if {
 	within_area
 }
 
-exceedances contains sprintf("it reached %v m against a ceiling of %v m", [p.maxAltitudeM, object.get(plan, "plannedCeilingM", "no recorded")]) if not within_ceiling
+exceedances contains sprintf("it reached %v m against a ceiling of %v m", [object.get(input, ["context", "drone", "series", "flown", "max"], "an unknown height"), object.get(plan, "plannedCeilingM", "no recorded")]) if not within_ceiling
 
 exceedances contains sprintf("it flew from %v to %v, outside its window of %v to %v", [
 	object.get(p, "takeoffAt", "?"), object.get(p, "landedAt", "?"),
@@ -144,6 +188,51 @@ deny contains "the track named is not this flight's" if {
 deny contains "the flight's times or height do not make sense: take-off must come before landing, and height must be a number of metres" if {
 	closing
 	not flown_well_formed
+}
+
+drone_named := object.get(p, "droneId", "the drone named") if is_string(object.get(p, "droneId", null))
+
+default drone_named := "the drone named"
+
+deny contains sprintf("%v is not the drone this flight is flown by", [drone_named]) if {
+	closing
+	not drone_flew_it
+}
+
+deny contains "S2 holds no telemetry of the drone above 1 m over the flight as claimed: nothing to judge it on" if {
+	closing
+	drone_flew_it
+	not s2_saw_it
+}
+
+deny contains sprintf("the closer says it took off at %v; S2's telemetry shows %v", [p.takeoffAt, flown_s2.above.first_at]) if {
+	closing
+	s2_saw_it
+	not takeoff_matches
+}
+
+deny contains sprintf("the closer says it landed at %v; S2's telemetry shows %v", [p.landedAt, flown_s2.above.last_at]) if {
+	closing
+	s2_saw_it
+	not landing_matches
+}
+
+deny contains sprintf("the closer says it gained at most %v m; S2's telemetry shows %v m", [p.maxAltitudeM, s2_max]) if {
+	closing
+	s2_saw_it
+	not height_matches
+}
+
+deny contains "S2's telemetry shows the drone airborne in the two minutes before the claimed take-off: the flight began earlier" if {
+	closing
+	s2_saw_it
+	not grounded_before
+}
+
+deny contains "S2's telemetry shows the drone airborne in the two minutes after the claimed landing: the flight ended later" if {
+	closing
+	s2_saw_it
+	not grounded_after
 }
 
 deny contains sprintf("it went outside its authorisation, so it must close with closeFlightWithExceedance, which records the occurrence: %s", [concat("; ", sort(exceedances))]) if {
