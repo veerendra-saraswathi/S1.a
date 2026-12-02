@@ -23,10 +23,12 @@ Docker (openpolicyagent/opa). It checks, and fails on, any of:
 6. with an anchor in the bundle: an entry it covers without a valid Merkle inclusion proof
    against the anchor's root, or an anchor for another tenant; and with `--anchor-copy`
    (the anchor fetched from the locked bucket independently, `fetch_anchor.py`), an anchor
-   that differs from that copy.
+   that differs from that copy; and an anchor that names the anchor before it
+   (format s2-audit-anchor/2) with a consistency proof that does not show it extends it.
 
 It says what it cannot prove: without `--anchor-copy`, that the bundle's anchor is the one
-in the bucket; for decisions from before S2 recorded policy revisions, that the policies
+in the bucket; that every earlier anchor is consistent with this one (that is
+`check_history.py`'s job: it walks the bucket); for decisions from before S2 recorded policy revisions, that the policies
 are those served at decision time; and that `record/flight.json` (the state at export)
 is current.
 """
@@ -118,7 +120,8 @@ def entry_hash(entry: dict[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Merkle inclusion (RFC 6962 / 9162). A copy of S2's packages/s2-common/src/s2_common/merkle.py.
+# Merkle inclusion and consistency (RFC 6962 / 9162). A copy of S2's
+# packages/s2-common/src/s2_common/merkle.py.
 # --------------------------------------------------------------------------- #
 
 
@@ -148,6 +151,59 @@ def verify_inclusion(index: int, size: int, leaf: bytes, path: list[bytes], expe
         fn >>= 1
         sn >>= 1
     return sn == 0 and r == expected_root
+
+
+def verify_consistency(first: int, second: int, first_root: bytes, second_root: bytes, path: list[bytes]) -> bool:
+    """RFC 9162 2.1.4.2: the tree of `first` leaves is a prefix of the tree of `second`."""
+    if not 0 < first <= second:
+        return False
+    if first == second:
+        return not path and first_root == second_root
+    if not path and first & (first - 1):
+        return False
+    proof = list(path)
+    if first & (first - 1) == 0:
+        proof.insert(0, first_root)
+    fn, sn = first - 1, second - 1
+    while fn & 1:
+        fn >>= 1
+        sn >>= 1
+    fr = sr = proof[0]
+    for c in proof[1:]:
+        if sn == 0:
+            return False
+        if fn & 1 or fn == sn:
+            fr = node_hash(c, fr)
+            sr = node_hash(c, sr)
+            if not fn & 1:
+                while not fn & 1 and fn != 0:
+                    fn >>= 1
+                    sn >>= 1
+        else:
+            sr = node_hash(sr, c)
+        fn >>= 1
+        sn >>= 1
+    return sn == 0 and fr == first_root and sr == second_root
+
+
+def check_link(anchor: dict[str, Any]) -> str | None:
+    """An anchor's link to the one before it: None if it holds (or there is none), else why not."""
+    previous = anchor.get("previous")
+    if previous is None:
+        return None
+    try:
+        ok = verify_consistency(
+            previous["tree_size"],
+            anchor["tree_size"],
+            bytes.fromhex(previous["root"]),
+            bytes.fromhex(anchor["root"]),
+            [bytes.fromhex(h) for h in previous["consistency"]],
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        return f"its link to the anchor before it is malformed ({exc!r})"
+    if not ok:
+        return f"its consistency proof does not show it extends the anchor of {previous['tree_size']} before it"
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -308,6 +364,9 @@ def check_anchor(
     size, tree_root = anchor["tree_size"], bytes.fromhex(anchor["root"])
     if copy is not None and copy != body:
         report.fail("the bundle's anchor differs from the copy fetched from the bucket")
+    broken = check_link(anchor)
+    if broken:
+        report.fail(f"the anchor: {broken}")
     proven = 0
     for entry in entries:
         seq = entry["seq"]
@@ -436,6 +495,7 @@ def main() -> None:
         inputs = check_inputs(z, entries, report)
         copy = args.anchor_copy.read_bytes() if args.anchor_copy else None
         anchored = check_anchor(z, entries, report, copy)
+        anchor_doc = json.loads(z.read("anchor/anchor.json")) if anchored else {}
         decisions = [e for e in entries if policy_of(e)]
         legacy = [
             e["seq"]
@@ -453,6 +513,8 @@ def main() -> None:
         size, proven = anchored
         against = "the bucket's copy" if args.anchor_copy else "the bundle's copy (not compared with the bucket)"
         print(f"  anchor           {proven} of {len(entries)} entries proven in the tree of {size}, against {against}")
+        if anchor_doc.get("previous"):
+            print(f"                   extends the anchor of {anchor_doc['previous']['tree_size']} before it (consistency proof checked)")
     print(f"  policy inputs    {len(inputs)} present and matching their digests")
     if args.no_rerun:
         print(f"  decisions        {len(decisions)} cite kept inputs; not re-run (--no-rerun)")
@@ -478,6 +540,11 @@ def main() -> None:
         report.note(
             f"{reran[1]} decision(s) predate S2 recording policy revisions: re-run on the policies served at"
             " export, which need not be those that made them."
+        )
+    if anchored:
+        report.note(
+            "That every earlier anchor of this chain is consistent with this one is not checked here:"
+            " tools/evidence/check_history.py walks the locked bucket for that."
         )
     report.note("record/flight.json is the state at export, for reading; nothing above relies on it.")
 

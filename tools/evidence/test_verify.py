@@ -364,3 +364,58 @@ def test_a_cited_revision_the_bundle_lacks_fails(files: dict[str, bytes]) -> Non
         f"seq 1: cites policy revision {missing[:12]}…, which the bundle lacks",
         f"seq 2: cites policy revision {missing[:12]}…, which the bundle lacks",
     ]
+
+
+def _consistency(m: int, leaves: list[bytes], whole: bool = True) -> list[bytes]:
+    """RFC 9162 2.1.4.1's SUBPROOF, recursively: what S2's anchorer writes as `consistency`."""
+    n = len(leaves)
+    if m == n:
+        return [] if whole else [_mth(leaves)]
+    k = 1
+    while k * 2 < n:
+        k *= 2
+    if m <= k:
+        return [*_consistency(m, leaves[:k], whole), _mth(leaves[k:])]
+    return [*_consistency(m - k, leaves[k:], False), _mth(leaves[:k])]
+
+
+def test_consistency_proofs_verify_for_every_prefix() -> None:
+    leaves = [verify.leaf_hash(hashlib.sha256(str(i).encode()).digest()) for i in range(40)]
+    for n in range(1, 40):
+        for m in range(1, n + 1):
+            path = _consistency(m, leaves[:n])
+            assert verify.verify_consistency(m, n, _mth(leaves[:m]), _mth(leaves[:n]), path), (m, n)
+    path = _consistency(6, leaves[:21])
+    assert not verify.verify_consistency(6, 21, _mth(leaves[:5]), _mth(leaves[:21]), path)
+    assert not verify.verify_consistency(6, 21, _mth(leaves[:6]), _mth(leaves[:20]), path)
+    assert not verify.verify_consistency(6, 21, _mth(leaves[:6]), _mth(leaves[:21]), path[:-1])
+
+
+def _linked(files: dict[str, bytes], previous: int) -> dict[str, bytes]:
+    """An anchor over the whole chain that names the anchor of `previous` entries before it."""
+    anchored = _anchored(files)
+    anchor = json.loads(anchored["anchor/anchor.json"])
+    leaves = [verify.leaf_hash(bytes.fromhex(e["entry_hash"])) for e in json.loads(files["audit/entries.json"])]
+    anchor["format"] = "s2-audit-anchor/2"
+    anchor["previous"] = {
+        "tree_size": previous,
+        "root": _mth(leaves[:previous]).hex(),
+        "consistency": [p.hex() for p in _consistency(previous, leaves)],
+    }
+    return {**anchored, "anchor/anchor.json": json.dumps(anchor, sort_keys=True, separators=(",", ":")).encode()}
+
+
+def test_an_anchor_linked_to_the_one_before_proves_it_extends_it(files: dict[str, bytes]) -> None:
+    result, report = _anchor_check(_linked(files, 2))
+    assert report.failures == [] and result == (3, 3)
+
+
+def test_an_anchor_whose_link_does_not_hold_fails(files: dict[str, bytes]) -> None:
+    linked = _linked(files, 2)
+    anchor = json.loads(linked["anchor/anchor.json"])
+    anchor["previous"]["consistency"][0] = hashlib.sha256(b"another subtree").hexdigest()
+    forged = {**linked, "anchor/anchor.json": json.dumps(anchor, sort_keys=True, separators=(",", ":")).encode()}
+    _, report = _anchor_check(forged)
+    assert report.failures == [
+        "the anchor: its consistency proof does not show it extends the anchor of 2 before it"
+    ]

@@ -132,13 +132,30 @@ Limits, written on the record:
 - a revision's modules don't hash to it, or a decision cites a revision the bundle lacks;
 - re-running a decision gives a different outcome. It POSTs each kept input, byte for byte, to a policy engine that serves only the modules of that decision's own revision;
 - an entry the anchor covers has no inclusion proof that reaches the anchor's root;
-- the bundle's anchor differs from a copy fetched straight from the bucket.
+- the bundle's anchor differs from a copy fetched straight from the bucket;
+- the anchor names the anchor before it, and its consistency proof doesn't show it extends that one.
 
 `make verify-evidence` fetches that copy first (`tools/evidence/fetch_anchor.py`). It uses the reader's own credentials for the bucket, not S2, and refuses an anchor that isn't locked in compliance mode. The verifier then compares the bundle's anchor with that copy.
+
+### The anchored history only grows
+
+An inclusion proof places entries in one anchor. It says nothing about the anchors before it: an anchorer made to anchor a rewritten chain would still write a valid-looking root. Since S2's anchor format `s2-audit-anchor/2`, each anchor names the one before it and carries a consistency proof (RFC 9162 2.1.4) that its tree extends that one. This is the incremental proof of Crosby and Wallach's history tree, in about log2(n) hashes, without the chain.
+
+`tools/evidence/check_history.py` (`make check-history`, and the last step of `make verify-evidence`) reads every anchor of the tenant straight from the bucket, with the reader's own credentials, and fails when:
+
+- an anchor isn't locked in compliance mode, or its key holds more than one version, or a delete marker;
+- an anchor's content disagrees with its key (another tenant, another size);
+- an anchor names anything but the bucket's anchor before it, or its proof doesn't show it extends it;
+- with `--bundle` or `--since`, the anchor you kept isn't in the bucket byte for byte.
+
+When they all hold, every anchored entry is in every later anchor, unchanged. S2's database and its anchorer aren't trusted for it. Anchors written before format `/2` carry no link; with `S2=1` (`--s2`) the proof for each such gap comes from S2's `GET /v1/audit/consistency` and is checked against the two roots from the bucket, so S2 still isn't trusted.
+
+Checked on the Compose stack (2026-12-02): FLT-DEMO-0010's bundle verified, its anchor of 13766 linked to the anchor of 13764, and all 13 anchors in the bucket, from 13703 to 13766, each extend the one before (12 links: 1 its own, 11 by S2's proof). FLT-DEMO-0009's anchor of 13713, kept since 2026-11-30, is in the bucket unchanged.
 
 Limits, written on the record:
 
 - **The anchor is only as independent as its bucket.** A proof shows that an entry was in the chain when the anchor was written, and the lock stops the anchor being changed. On the Compose stack, though, the bucket is S2's own object store on the same machine. In production it must sit in an account that S2's operators can't reach.
+- **The history is checked only as far back as the bucket keeps it.** Anchors are locked for their retention (7 days on the Compose stack) and could be deleted after it. An auditor who keeps an anchor (every bundle has one) can check later history against it with `--since`; once the bucket has dropped it, `--s2` joins it to the oldest anchor still there.
 - **Entries written after the last anchor** wait for the next one, a minute on the Compose stack. The exporter waits up to three minutes; past that, the verifier lists any entries it couldn't prove.
 - **Decisions made before S2 recorded policy revisions** are re-run on the policies served at export, which may not be the ones that made them, and the verifier says so. Every later decision re-runs on its own revision, however the policies have changed since.
 - **Documents are references.** Certificates and permits hold `media_ref` URIs, and the bundle carries the references, not the files.

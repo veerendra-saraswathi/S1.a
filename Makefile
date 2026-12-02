@@ -17,6 +17,7 @@
 #   make flight-demo      plan a flight: refused, record completed, then authorised
 #   make close-flight FLIGHT=...  close an authorised flight from its telemetry
 #   make evidence FLIGHT=...      export a flight's evidence bundle; make verify-evidence BUNDLE=...
+#   make check-history            check the anchored audit history only grew, from the locked bucket
 #   make gate        walk a build through the gate, from record to bench pass
 #   make bench       end-to-end latency per hop at increasing load (needs S2 up)
 #   make soak        one load for an hour, judged a minute at a time (DRONES=100 MINUTES=60)
@@ -73,7 +74,7 @@ REPORT   ?= $(CONNECTORS)/examples/TR-HILS-0058.json
 RECORD   ?= $(CONNECTORS)/examples/BLD-FC-2026.11.4.json
 
 .DEFAULT_GOAL := help
-.PHONY: help soak test test-gateway test-gateway-linux test-connectors check-contract test-policy test-compliance install-policy apply-compliance flight-demo close-flight evidence verify-evidence test-evidence build build-can run run-dry \
+.PHONY: help soak test test-gateway test-gateway-linux test-connectors check-contract test-policy test-compliance install-policy apply-compliance flight-demo close-flight evidence verify-evidence check-history test-evidence build build-can run run-dry \
         sim sitl-image sitl sitl-gw sitl-fly sitl-stop sitl-fleet sitl-fleet-gw sitl-fleet-fly sitl-fleet-stop pipeline pipeline-dry can-dry can-run can-golden bench bench-go seed seed-dry submit-bench submit-bench-dry submit-build submit-build-dry gate \
         golden lint fmt clean
 
@@ -128,6 +129,10 @@ verify-evidence:  ## fetch the bundle's anchor from the locked bucket, then veri
 	@test -n "$(BUNDLE)" || { echo "set BUNDLE, e.g. make verify-evidence BUNDLE=evidence/FLT-DEMO-0008-....zip"; exit 1; }
 	uv run tools/evidence/fetch_anchor.py $(BUNDLE)
 	uv run tools/evidence/verify.py $(BUNDLE) --anchor-copy $(basename $(BUNDLE)).anchor.json
+	uv run tools/evidence/check_history.py --bundle $(BUNDLE)
+
+check-history:  ## walk the tenant's anchors in the locked bucket: each must extend the one before (BUNDLE=... optional; S2=1 proves pre-/2 gaps)
+	uv run tools/evidence/check_history.py $(if $(BUNDLE),--bundle $(BUNDLE)) $(if $(S2),--s2)
 
 test-evidence:  ## the verifier's tests: re-hashing, tampering, and a real bundle's entries
 	uv run --quiet --with pytest pytest -q tools/evidence
