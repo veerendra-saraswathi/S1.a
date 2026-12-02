@@ -26,6 +26,9 @@ Docker (openpolicyagent/opa). It checks, and fails on, any of:
    that differs from that copy; and an anchor that names the anchor before it
    (format s2-audit-anchor/2) with a consistency proof that does not show it extends it.
 
+7. a document an entry or the record names (`s2-document:sha256:<hex>`) that the bundle
+   lacks, or whose bytes do not hash to that digest.
+
 It says what it cannot prove: without `--anchor-copy`, that the bundle's anchor is the one
 in the bucket; that every earlier anchor is consistent with this one (that is
 `check_history.py`'s job: it walks the bucket); for decisions from before S2 recorded policy revisions, that the policies
@@ -38,6 +41,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -52,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 FORMAT = "s2-flight-evidence/1"
+DOCUMENT_REF = re.compile(r"s2-document:sha256:([0-9a-f]{64})")
 OPA_IMAGE = "openpolicyagent/opa:1.20.2"
 
 # --------------------------------------------------------------------------- #
@@ -394,6 +399,36 @@ def check_anchor(
     return size, proven
 
 
+def check_documents(z: zipfile.ZipFile, entries: list[dict[str, Any]], report: Report) -> tuple[int, int]:
+    """Each document the entries name, present and hashing to its digest. Returns (named, by the chain).
+
+    The entries' references are what count: their hashes are checked and anchored, so a
+    digest named there is one the chain commits to. Those named only in record/flight.json
+    (the state at export) are checked too, and said to be.
+    """
+    by_chain = set(DOCUMENT_REF.findall(json.dumps(entries)))
+    record = set(DOCUMENT_REF.findall(z.read("record/flight.json").decode())) if "record/flight.json" in z.namelist() else set()
+    named = by_chain | record
+    names = set(z.namelist())
+    for sha in sorted(named):
+        path = f"documents/{sha}"
+        if path not in names:
+            report.fail(f"document {sha[:16]}… is named {'by the audit chain' if sha in by_chain else 'by the record'} but not in the bundle")
+            continue
+        if hashlib.sha256(z.read(path)).hexdigest() != sha:
+            report.fail(f"document {sha[:16]}…: its bytes do not hash to the digest the record names")
+    extra = sorted(n.removeprefix("documents/") for n in names if n.startswith("documents/") and n != "documents/index.json") 
+    unnamed = [sha for sha in extra if sha not in named]
+    if unnamed:
+        report.note(f"{len(unnamed)} document(s) in the bundle that nothing names: {[u[:16] for u in unnamed]}")
+    if record - by_chain:
+        report.note(
+            f"{len(record - by_chain)} document(s) named only by record/flight.json, not by a bundled entry:"
+            " checked against their digests, but the chain does not commit to them here"
+        )
+    return len(named), len(by_chain)
+
+
 def policy_revision(sources: list[str]) -> str:
     """A bundle's revision: SHA-256 of its modules' sources, sorted, as a compact JSON list.
     A copy of S2's packages/s2-common/src/s2_common/policy_bundle.py."""
@@ -503,6 +538,7 @@ def main() -> None:
             if not policy_of(e) and e["event_type"] in {"action.requested", "action.executed", "action.denied"}
         ]
         revisions = check_revisions(z, entries, report)
+        documented = check_documents(z, entries, report)
         reran = (0, 0) if args.no_rerun or not inputs else rerun(z, entries, inputs, revisions, report)
 
     flight = manifest.get("flight")
@@ -516,6 +552,8 @@ def main() -> None:
         if anchor_doc.get("previous"):
             print(f"                   extends the anchor of {anchor_doc['previous']['tree_size']} before it (consistency proof checked)")
     print(f"  policy inputs    {len(inputs)} present and matching their digests")
+    if documented[0]:
+        print(f"  documents        {documented[0]} named ({documented[1]} by the audit chain), each checked against its digest")
     if args.no_rerun:
         print(f"  decisions        {len(decisions)} cite kept inputs; not re-run (--no-rerun)")
     else:

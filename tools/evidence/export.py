@@ -17,6 +17,9 @@ pilot's record carries personal data, marked pii), and collects:
   permit, the track), with each one's request and approval, so the bundle shows who
   entered each piece of evidence and who checked it;
 * the exact input each of those decisions was given, as S2 keeps it, by its SHA-256;
+* every document (certificate, permit, insurance policy) a bundled entry or the record
+  names by `s2-document:sha256:<hex>`, the file itself, checked against its digest, with
+  the entry that records who stored it;
 * the Rego modules S2's policy engine is serving;
 * the flight and its linked objects as they stand now, and the audit chain's head.
 
@@ -30,6 +33,7 @@ import argparse
 import hashlib
 import io
 import json
+import re
 import sys
 import time
 import zipfile
@@ -41,6 +45,7 @@ import httpx
 
 FORMAT = "s2-flight-evidence/1"
 DECISIONS = {"action.requested", "action.executed", "action.denied", "action.failed", "action.rejected"}
+DOCUMENT_REF = re.compile(r"s2-document:sha256:([0-9a-f]{64})")
 FLIGHT_LINKS = ["flownBy", "pilotedBy", "flewBuild", "authorisedBy", "tracks", "occurrences"]
 
 
@@ -199,6 +204,22 @@ def main() -> None:
     if hidden:
         sys.exit(f"entries {hidden} are redacted for '{args.user}': the bundle needs every clearance the record carries")
 
+    # The documents the entries and the record name, and the entries that stored them. The
+    # chain commits to each digest through the parameters that named it; the bytes go in
+    # the bundle so the verifier can check them against it.
+    named = set(DOCUMENT_REF.findall(json.dumps([bundle_entries, flight, linked])))
+    stored_by = [e for e in entries if e["event_type"] == "document.stored" and e.get("resource_id") in named]
+    bundle_entries = sorted({e["seq"]: e for e in [*bundle_entries, *stored_by]}.values(), key=lambda e: e["seq"])
+    documents: dict[str, bytes] = {}
+    index: dict[str, Any] = {}
+    for sha in sorted(named):
+        info = s2.get(f"/v1/documents/{sha}/info").json()
+        body = s2.get(f"/v1/documents/{sha}").content
+        if hashlib.sha256(body).hexdigest() != sha:
+            sys.exit(f"S2 served bytes for document {sha} that do not hash to it")
+        documents[sha] = body
+        index[sha] = {k: info[k] for k in ("media_type", "filename", "size_bytes", "markings", "stored_at")}
+
     modules = httpx.get(f"{args.opa}/v1/policies", timeout=10).json()["result"]
     # Module ids are the paths OPA loaded them from (policies/s2/...): kept as they are.
     policies = {m["id"].removeprefix("policies/"): m["raw"] for m in modules if not m["id"].endswith("_test.rego")}
@@ -215,6 +236,9 @@ def main() -> None:
     # The policies of every revision a decision cites, as S2 kept them.
     revisions = sorted({r for e in bundle_entries if (r := ((e.get("details") or {}).get("policy") or {}).get("revision"))})
     files |= {f"policy-bundles/{r}.json": s2.get(f"/v1/audit/policy-bundles/{r}").content for r in revisions}
+    files |= {f"documents/{sha}": body for sha, body in documents.items()}
+    if documents:
+        files["documents/index.json"] = json.dumps(index, indent=2, ensure_ascii=False).encode()
     files["README.md"] = readme(args.flight, flight, bundle_entries).encode()
     if anchor is not None:
         # The anchor exactly as written to the locked bucket, where it was written, and
@@ -253,6 +277,7 @@ def main() -> None:
 
     decisions = [e for e in bundle_entries if e.get("details", {}).get("policy")]
     print(f"{path}: {len(bundle_entries)} audit entries, {len(decisions)} of them decisions with kept inputs,")
+    print(f"  {len(documents)} document(s) the record names, each checked against its SHA-256")
     print(
         f"  {len(inputs)} policy inputs, {len(revisions)} policy revision(s), {len(policies)} modules served at"
         f" export, chain head seq {head['seq']}"
@@ -320,6 +345,8 @@ def readme(key: str, flight: dict[str, Any], entries: list[dict[str, Any]]) -> s
         "- `policy-bundles/<revision>.json`: the policies each decision's revision names, as S2 kept them",
         "- `policies/`: the Rego the policy engine served at export, for decisions older than revisions",
         "- `record/flight.json`: the flight and its linked objects as they stood at export",
+        "- `documents/<sha256>`: each certificate, permit or policy document the record names, and",
+        "  `documents/index.json`: its media type, file name and markings",
         "",
         "This bundle holds personal data.",
     ]

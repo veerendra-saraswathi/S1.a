@@ -419,3 +419,52 @@ def test_an_anchor_whose_link_does_not_hold_fails(files: dict[str, bytes]) -> No
     assert report.failures == [
         "the anchor: its consistency proof does not show it extends the anchor of 2 before it"
     ]
+
+
+# --------------------------------------------------------------------------- #
+# Documents: each named by its SHA-256 in the record, carried in the bundle
+# --------------------------------------------------------------------------- #
+
+DOC = b"SAMANVAYA DEMO DOCUMENT\nNot issued by any authority.\n"
+DOC_SHA = hashlib.sha256(DOC).hexdigest()
+
+
+def _with_document(files: dict[str, bytes], in_chain: bool = True) -> dict[str, bytes]:
+    record = {"flight": {}, "links": {"insurance": [{"properties": {"document": f"s2-document:sha256:{DOC_SHA}"}}]}}
+    out = {**files, f"documents/{DOC_SHA}": DOC, "record/flight.json": json.dumps(record).encode()}
+    if in_chain:
+        entries = json.loads(files["audit/entries.json"])
+        entries[0]["details"]["parameters"] = {"document": f"s2-document:sha256:{DOC_SHA}"}
+        out["audit/entries.json"] = json.dumps(entries).encode()
+    return out
+
+
+def _documents(files: dict[str, bytes]) -> tuple[tuple[int, int], verify.Report]:
+    z = _bundle(files)
+    report = verify.Report()
+    return verify.check_documents(z, json.loads(z.read("audit/entries.json")), report), report
+
+
+def test_a_named_document_is_checked_against_its_digest(files: dict[str, bytes]) -> None:
+    counts, report = _documents(_with_document(files))
+    assert counts == (1, 1) and report.failures == [] and report.notes == []
+
+
+def test_a_missing_document_fails(files: dict[str, bytes]) -> None:
+    bundle = _with_document(files)
+    del bundle[f"documents/{DOC_SHA}"]
+    _, report = _documents(bundle)
+    assert report.failures == [f"document {DOC_SHA[:16]}… is named by the audit chain but not in the bundle"]
+
+
+def test_a_changed_document_fails(files: dict[str, bytes]) -> None:
+    # The manifest is rebuilt with the changed file, as someone repacking the bundle would.
+    bundle = {**_with_document(files), f"documents/{DOC_SHA}": DOC.replace(b"Not", b"Now")}
+    _, report = _documents(bundle)
+    assert report.failures == [f"document {DOC_SHA[:16]}…: its bytes do not hash to the digest the record names"]
+
+
+def test_a_document_named_only_by_the_record_is_said_to_be(files: dict[str, bytes]) -> None:
+    counts, report = _documents(_with_document(files, in_chain=False))
+    assert counts == (1, 0) and report.failures == []
+    assert any("named only by record/flight.json" in n for n in report.notes)

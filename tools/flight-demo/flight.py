@@ -107,6 +107,28 @@ EVIDENCE: list[tuple[str, dict[str, Any]]] = [
 
 AUTHORISE = {"flightId": FLIGHT, "droneId": DRONE, "pilotId": PILOT}
 
+# The record actions that take a document, and the markings each document carries: the
+# pilot's certificate is personal data, as its property is marked in the pack.
+DOCUMENTED: dict[str, list[str]] = {
+    "recordPilotCertificate": ["pii"],
+    "recordRegistration": [],
+    "recordTypeCertificate": [],
+    "recordInsurance": [],
+    "recordPermissionGranted": [],
+}
+
+
+def demo_document(action: str, params: dict[str, Any]) -> bytes:
+    """A plain-text stand-in for the certificate or permit, labelled as what it is."""
+    lines = [
+        "SAMANVAYA DEMO DOCUMENT",
+        "Not issued by any authority. Made by tools/flight-demo to test the record; it certifies nothing.",
+        "",
+        f"Record: {action}",
+        *(f"{name}: {value}" for name, value in params.items() if name != "document"),
+    ]
+    return ("\n".join(lines) + "\n").encode()
+
 # tools/sitl/fly.py flies a 100 m square north and east of SITL's home; its centre.
 SITL_HOME = (17.4401, 78.3489)  # lat, lon
 SORTIE_CENTRE = (SITL_HOME[0] + 50 / 111_320, SITL_HOME[1] + 50 / (111_320 * math.cos(math.radians(SITL_HOME[0]))))
@@ -144,9 +166,32 @@ class Stack:
             self.tokens[user] = response.json()["access_token"]
         return {"Authorization": f"Bearer {self.tokens[user]}"}
 
+    def store_document(self, body: bytes, markings: list[str], filename: str) -> str:
+        """Keep a document in S2 under its SHA-256; its reference for the record.
+
+        A document marked pii is stored by `admin`: the dev operator is not cleared for
+        personal data, and whoever stores a document must be cleared to read it back.
+        """
+        user = "admin" if markings else "operator"
+        response = self.client.post(
+            "/v1/documents",
+            content=body,
+            params={"marking": markings, "filename": filename},
+            headers={**self.headers(user), "Content-Type": "text/plain; charset=utf-8"},
+        )
+        if response.status_code not in (200, 201):
+            sys.exit(f"storing {filename} -> {response.status_code}\n{response.text}")
+        return response.json()["ref"]
+
     def act(self, action: str, params: dict[str, Any]) -> httpx.Response:
-        """Request as `operator`; approve as `approver` if it waits for a second person."""
+        """Request as `operator`; approve as `approver` if it waits for a second person.
+
+        A record that takes a document gets one: stored in S2 first, then named by its
+        SHA-256, so the audit chain commits to the file."""
         subject = next(iter(params.values()))
+        if action in DOCUMENTED and "document" not in params:
+            ref = self.store_document(demo_document(action, params), DOCUMENTED[action], f"{subject}.txt")
+            params = {**params, "document": ref}
         response = self.client.post(
             f"/v1/actions/{action}/apply",
             json={"parameters": params},
