@@ -35,13 +35,32 @@ without the motors ever armed, or fewer than two positions while airborne.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
+from pathlib import Path
 from typing import Any
 
 import httpx
+
+
+def _load_ontology() -> Any:
+    """The typed S2 client the connectors use (connectors/src/s2_connectors/ontology.py,
+    generated from the packs: `make ontology-client`). Loaded from its file, because it
+    needs only the standard library and this script does not install the connectors."""
+    path = Path(__file__).resolve().parents[2] / "connectors/src/s2_connectors/ontology.py"
+    spec = importlib.util.spec_from_file_location("s1a_ontology", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ontology = _load_ontology()
 
 AIRBORNE_M = 1.0
 MARGIN = timedelta(minutes=30)
@@ -77,60 +96,59 @@ def iso(t: datetime) -> str:
     return t.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-class S2:
-    def __init__(self, api: str, token_url: str, client_id: str, secret: str) -> None:
-        # The closer's own service account (client credentials), not a person's: it holds
-        # flight-closer, which alone may record a track and close a flight, and no
-        # operator role, so it can request nothing else.
-        response = httpx.post(
-            token_url,
-            data={"grant_type": "client_credentials", "client_id": client_id, "client_secret": secret},
-            timeout=10,
+def connect(api: str, token_url: str, client_id: str, secret: str) -> Any:
+    """The ontology, as the closer's own service account (client credentials), not a person:
+    it holds flight-closer, which alone may record a track and close a flight, and no
+    operator role, so it can request nothing else."""
+    response = httpx.post(
+        token_url,
+        data={"grant_type": "client_credentials", "client_id": client_id, "client_secret": secret},
+        timeout=10,
+    )
+    if response.status_code != 200:
+        sys.exit(
+            f"no token for client '{client_id}' from {token_url}: {response.status_code} {response.text[:200]}\n"
+            "On a stack created before the closer had its own identity, run `make dev-closer-client` in S2."
         )
-        if response.status_code != 200:
-            sys.exit(
-                f"no token for client '{client_id}' from {token_url}: {response.status_code} {response.text[:200]}\n"
-                "On a stack created before the closer had its own identity, run `make dev-closer-client` in S2."
-            )
-        self.client = httpx.Client(
-            base_url=api, timeout=30, headers={"Authorization": f"Bearer {response.json()['access_token']}"}
-        )
+    return ontology.Ontology.connect(api, response.json()["access_token"])
 
-    def get(self, path: str, **params: Any) -> Any:
-        response = self.client.get(path, params=params)
-        if response.status_code != 200:
-            sys.exit(f"GET {path} -> {response.status_code}\n{response.text[:300]}")
-        return response.json()
 
-    def positions(self, drone: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
-        """Every reported position in [start, end], read in chunks like the series."""
-        points: list[dict[str, Any]] = []
-        t = start
-        while t <= end:
-            upto = min(t + CHUNK, end + timedelta(milliseconds=1))
-            body = self.get(
-                f"/v1/objects/CommercialDrone/{drone}/positions", start=iso(t), end=iso(upto), limit=10000
-            )
-            if len(body["points"]) == 10000:
-                sys.exit(f"more than 10,000 positions in five minutes from {iso(t)}: lower the gateway's rate")
-            points += body["points"]
-            t = upto
-        return points
+def when(value: datetime | str) -> datetime:
+    """A timestamp the client read: a datetime (a string only if one was written)."""
+    return value if isinstance(value, datetime) else parse(value)
 
-    def series(self, drone: str, prop: str, start: datetime, end: datetime) -> list[tuple[datetime, float]]:
-        """Every point in [start, end), read in chunks so none is cut off by the per-read limit."""
-        points: list[tuple[datetime, float]] = []
-        t = start
-        while t < end:
-            upto = min(t + CHUNK, end)
-            body = self.get(
-                f"/v1/objects/CommercialDrone/{drone}/timeseries/{prop}", start=iso(t), end=iso(upto), limit=10000
-            )
-            if len(body["points"]) == 10000:
-                sys.exit(f"more than 10,000 {prop} points in five minutes from {iso(t)}: lower the gateway's rate")
-            points += [(parse(p["time"]), float(p["value"])) for p in body["points"] if p["value"] is not None]
-            t = upto
-        return points
+
+def exact(t: datetime) -> str:
+    """A time S2 reported, sent back at its full precision."""
+    return t.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def positions(onto: Any, drone: str, start: datetime, end: datetime) -> list[Any]:
+    """Every reported position in [start, end], read in chunks like the series."""
+    points: list[Any] = []
+    t = start
+    while t <= end:
+        upto = min(t + CHUNK, end + timedelta(milliseconds=1))
+        chunk = onto.commercial_drone.positions(drone, start=iso(t), end=iso(upto), limit=10000)
+        if len(chunk) == 10000:
+            sys.exit(f"more than 10,000 positions in five minutes from {iso(t)}: lower the gateway's rate")
+        points += chunk
+        t = upto
+    return points
+
+
+def series(read: Callable[..., Any], name: str, drone: str, start: datetime, end: datetime) -> list[tuple[datetime, float]]:
+    """Every point in [start, end), read in chunks so none is cut off by the per-read limit."""
+    points: list[tuple[datetime, float]] = []
+    t = start
+    while t < end:
+        upto = min(t + CHUNK, end)
+        chunk = read(drone, start=iso(t), end=iso(upto), limit=10000).points
+        if len(chunk) == 10000:
+            sys.exit(f"more than 10,000 {name} points in five minutes from {iso(t)}: lower the gateway's rate")
+        points += [(p.time, p.value) for p in chunk]
+        t = upto
+    return points
 
 
 def main() -> None:
@@ -143,23 +161,30 @@ def main() -> None:
     # The secret comes from the environment, never the command line; the default is the
     # Compose stack's (S2's keycloak-clients/s1a-closer.json).
     secret = os.environ.get("S1A_CLOSER_SECRET", "s1a-closer-dev-secret")
-    s2 = S2(args.api, args.token_url, args.client_id, secret)
+    onto = connect(args.api, args.token_url, args.client_id, secret)
+    try:
+        close(onto, args.flight)
+    except ontology.S2Error as e:
+        sys.exit(str(e))
+    except ontology.ContractError as e:
+        sys.exit(f"S2's answer does not match the packs this closer was built from: {e}")
 
-    plan = s2.get(f"/v1/objects/Flight/{args.flight}")["properties"]
-    if plan.get("status") != "AUTHORISED":
-        sys.exit(f"{args.flight} is {plan.get('status')}: only an AUTHORISED flight is closed")
-    drones = s2.get(f"/v1/objects/Flight/{args.flight}/links/flownBy")
-    drones = drones.get("items", drones) if isinstance(drones, dict) else drones
+
+def close(onto: Any, flight: str) -> None:
+    plan = onto.flight.get(flight)
+    if plan.status != "AUTHORISED":
+        sys.exit(f"{flight} is {plan.status}: only an AUTHORISED flight is closed")
+    drones = onto.flight.flown_by(flight)
     if len(drones) != 1:
-        sys.exit(f"{args.flight} is linked to {len(drones)} aircraft; expected one")
-    drone = drones[0]["primary_key"]
+        sys.exit(f"{flight} is linked to {len(drones)} aircraft; expected one")
+    drone = drones[0].drone_id
 
-    start, end = parse(plan["plannedStart"]), parse(plan["plannedEnd"])
-    ceiling = plan.get("plannedCeilingM")
+    start, end = when(plan.planned_start), when(plan.planned_end)
+    ceiling = plan.planned_ceiling_m  # required by the pack, so always on record
     lo, hi = start - MARGIN, min(end + MARGIN, datetime.now(UTC))
-    height = s2.series(drone, "relativeAltitude", lo, hi)
-    armed = s2.series(drone, "armed", lo, hi)
-    print(f"{args.flight}: {drone}, planned {iso(start)} to {iso(end)}, ceiling {ceiling} m")
+    height = series(onto.commercial_drone.relative_altitude, "relativeAltitude", drone, lo, hi)
+    armed = series(onto.commercial_drone.armed, "armed", drone, lo, hi)
+    print(f"{flight}: {drone}, planned {iso(start)} to {iso(end)}, ceiling {ceiling} m")
     print(f"  read {len(height)} height and {len(armed)} armed points from {iso(lo)} to {iso(hi)}")
 
     # The same drone may fly other sorties in the margins, before or after this flight.
@@ -178,12 +203,10 @@ def main() -> None:
     sorties = [s for s in sorties if s and s[-1][0] >= start and s[0][0] <= end]
 
     # One sortie, one flight: leave out any the drone's other closed flights already hold.
-    others = s2.get(f"/v1/objects/CommercialDrone/{drone}/links/flights")
-    others = others.get("items", others) if isinstance(others, dict) else others
     held = [
-        (parse(o["properties"]["takeoffAt"]), parse(o["properties"]["landedAt"]))
-        for o in others
-        if o["primary_key"] != args.flight and o["properties"].get("takeoffAt") and o["properties"].get("landedAt")
+        (when(o.takeoff_at), when(o.landed_at))
+        for o in onto.commercial_drone.flights(drone)
+        if o.flight_id != flight and o.takeoff_at and o.landed_at
     ]
     kept = [s for s in sorties if not any(a <= s[-1][0] and s[0][0] <= b for a, b in held)]
     if len(kept) < len(sorties):
@@ -201,54 +224,49 @@ def main() -> None:
     print(f"  airborne {iso(takeoff)} to {iso(landed)}, most height gained {peak} m")
 
     # The track: every position reported while airborne, thinned evenly if there are many.
-    positions = s2.positions(drone, takeoff, landed)
-    if len(positions) < 2:
-        sys.exit(f"{len(positions)} positions reported while airborne: no track, refusing to close")
-    step = max(1, -(-len(positions) // MAX_TRACK_POINTS))
-    kept_points = positions[::step]
-    if kept_points[-1] is not positions[-1]:
-        kept_points.append(positions[-1])
-    track_id = f"TRK-{args.flight}"
-    record = s2.client.post(
-        "/v1/actions/recordTrack/apply",
-        json={
-            "parameters": {
-                "trackId": track_id,
-                "flightId": args.flight,
-                "path": {"type": "LineString", "coordinates": [[p["lon"], p["lat"]] for p in kept_points]},
-                "pointCount": len(positions),
-                "firstAt": positions[0]["time"],
-                "lastAt": positions[-1]["time"],
-            }
-        },
-        headers={"Idempotency-Key": f"record-track:{args.flight}"},
-    )
-    if record.status_code not in (200, 409):
-        sys.exit(f"recordTrack -> {record.status_code}\n{record.text}")
-    print(f"  track {track_id}: {len(positions)} positions, {len(kept_points)} in the path")
+    track = positions(onto, drone, takeoff, landed)
+    if len(track) < 2:
+        sys.exit(f"{len(track)} positions reported while airborne: no track, refusing to close")
+    step = max(1, -(-len(track) // MAX_TRACK_POINTS))
+    kept_points = track[::step]
+    if kept_points[-1] is not track[-1]:
+        kept_points.append(track[-1])
+    track_id = f"TRK-{flight}"
+    try:
+        onto.actions.record_track(
+            track_id=track_id,
+            flight_id=flight,
+            path={"type": "LineString", "coordinates": [[p.lon, p.lat] for p in kept_points]},
+            point_count=len(track),
+            first_at=exact(track[0].time),
+            last_at=exact(track[-1].time),
+            idempotency_key=f"record-track:{flight}",
+        )
+    except ontology.S2Error as e:
+        if e.status != 409:  # 409: already recorded, which a re-run expects
+            raise
+    print(f"  track {track_id}: {len(track)} positions, {len(kept_points)} in the path")
 
     flown = {
-        "flightId": args.flight,
-        "droneId": drone,  # S2 reads this drone's telemetry to check the figures below
-        "trackId": track_id,
-        "takeoffAt": iso(takeoff),
-        "landedAt": iso(landed),
-        "maxAltitudeM": peak,
+        "flight_id": flight,
+        "drone_id": drone,  # S2 reads this drone's telemetry to check the figures below
+        "track_id": track_id,
+        "takeoff_at": iso(takeoff),
+        "landed_at": iso(landed),
+        "max_altitude_m": peak,
     }
     found: list[tuple[datetime, str]] = []
-    area = plan.get("plannedArea")
+    area = plan.planned_area
     if isinstance(area, dict):
-        outside = [p for p in positions if not area_contains(area, p["lon"], p["lat"])]
+        outside = [p for p in track if not area_contains(area, p.lon, p.lat)]
         if outside:
             found.append(
                 (
-                    parse(outside[0]["time"]),
-                    f"its track left its planned area: {len(outside)} of {len(positions)} positions outside",
+                    outside[0].time,
+                    f"its track left its planned area: {len(outside)} of {len(track)} positions outside",
                 )
             )
-    if not isinstance(ceiling, (int, float)):
-        found.append((takeoff, "no ceiling is on record for it"))
-    elif peak > ceiling:
+    if peak > ceiling:
         first_above = next(t for t, h in up if h > ceiling)
         found.append((first_above, f"it reached {peak} m against an authorised ceiling of {ceiling} m"))
     if takeoff < start:
@@ -256,32 +274,29 @@ def main() -> None:
     if landed > end:
         found.append((end, f"it was still airborne at {iso(end)}, when its window closed"))
 
+    key = f"close-flight:{flight}"
+    occurrence: dict[str, Any] = {}
+    try:
+        if found:
+            action = "closeFlightWithExceedance"
+            occurrence = {
+                "occurrence_id": f"OCC-{flight}-1",
+                "occurred_at": iso(min(t for t, _ in found)),
+                "summary": "Outside its authorisation: " + "; ".join(why for _, why in found),
+                "severity": "INCIDENT",
+            }
+            onto.actions.close_flight_with_exceedance(**flown, **occurrence, idempotency_key=key)
+        else:
+            action = "closeFlight"
+            onto.actions.close_flight(**flown, idempotency_key=key)
+    except ontology.S2Error as e:
+        if e.status == 403:
+            reasons = e.reasons or [e.message]
+            sys.exit(f"{action} refused:\n" + "\n".join(f"  - {r}" for r in reasons))
+        sys.exit(f"{action} -> {e}")
+    print(f"  {action}: {flight} FLOWN")
     if found:
-        action = "closeFlightWithExceedance"
-        params = {
-            **flown,
-            "occurrenceId": f"OCC-{args.flight}-1",
-            "occurredAt": iso(min(t for t, _ in found)),
-            "summary": "Outside its authorisation: " + "; ".join(why for _, why in found),
-            "severity": "INCIDENT",
-        }
-    else:
-        action, params = "closeFlight", flown
-
-    response = s2.client.post(
-        f"/v1/actions/{action}/apply",
-        json={"parameters": params},
-        headers={"Idempotency-Key": f"close-flight:{args.flight}"},
-    )
-    if response.status_code == 403:
-        detail = response.json().get("detail", {})
-        reasons = (detail.get("reasons") if isinstance(detail, dict) else None) or [response.text[:200]]
-        sys.exit(f"{action} refused:\n" + "\n".join(f"  - {r}" for r in reasons))
-    if response.status_code != 200:
-        sys.exit(f"{action} -> {response.status_code}\n{response.text}")
-    print(f"  {action}: {args.flight} FLOWN")
-    if found:
-        print(f"  {params['occurrenceId']} recorded: {params['summary']}")
+        print(f"  {occurrence['occurrence_id']} recorded: {occurrence['summary']}")
 
 
 if __name__ == "__main__":

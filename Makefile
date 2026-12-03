@@ -74,7 +74,7 @@ REPORT   ?= $(CONNECTORS)/examples/TR-HILS-0058.json
 RECORD   ?= $(CONNECTORS)/examples/BLD-FC-2026.11.4.json
 
 .DEFAULT_GOAL := help
-.PHONY: help soak test test-gateway test-gateway-linux test-connectors check-contract test-policy test-compliance install-policy apply-compliance flight-demo close-flight evidence verify-evidence check-history test-evidence build build-can run run-dry \
+.PHONY: help soak test test-gateway test-gateway-linux test-connectors ontology-client check-contract test-policy test-compliance install-policy apply-compliance flight-demo close-flight evidence verify-evidence check-history test-evidence build build-can run run-dry \
         sim sitl-image sitl sitl-gw sitl-fly sitl-stop sitl-fleet sitl-fleet-gw sitl-fleet-fly sitl-fleet-stop pipeline pipeline-dry can-dry can-run can-golden bench bench-go seed seed-dry submit-bench submit-bench-dry submit-build submit-build-dry gate \
         golden lint fmt clean
 
@@ -94,6 +94,12 @@ test-gateway-linux:  ## the gateways' tests on Linux, in Docker (pulls golang:1.
 
 test-connectors:  ## the connectors' tests, and the gateways' output against telemetry contract v1
 	cd $(CONNECTORS) && uv run --quiet pytest -q
+
+ontology-client:  ## regenerate the typed S2 client the connectors and closer use (needs an S2 checkout)
+	cd $(S2_DIR) && uv run s2-codegen python --pack ontologies/core-fleet/pack.yaml \
+		--pack $(CURDIR)/ontologies/drone-engineering/pack.yaml \
+		--pack $(CURDIR)/ontologies/flight-compliance/pack.yaml \
+		-o $(CURDIR)/$(CONNECTORS)/src/s2_connectors/ontology.py
 
 check-contract:  ## the pinned telemetry contract v1 is S2's, byte for byte (needs an S2 checkout)
 	@test -d $(S2_DIR)/$(CONTRACT) || { echo "no $(CONTRACT) in an S2 checkout at $(S2_DIR); set S2_DIR"; exit 1; }

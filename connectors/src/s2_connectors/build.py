@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from s2_connectors.contract import check, read
-from s2_connectors.model import ADMIN, Call, Run, advance_build, record_verdict, run_links, run_writes
+from s2_connectors.model import ADMIN, Call, Run, advance_build, call, record_verdict, run_links, run_writes
+from s2_connectors.ontology import UNSET, SoftwareBuild
+from s2_connectors.ontology import plan as planned
 
 CONTRACT = "s2.build-record/v1"
 SCHEMA = "build-record-v1.schema.json"
@@ -64,41 +66,41 @@ def load(path: str | Path) -> BuildRecord:
     return parse(read(path))
 
 
-def _build_properties(build: Build) -> dict[str, Any]:
-    properties: dict[str, Any] = {"name": build.name, "target": build.target}
-    for key in ("gitCommit", "artifactDigest", "builtAt"):
-        value = getattr(build, key)
-        if value is not None:
-            properties[key] = value
-    return properties
-
-
 def plan(record: BuildRecord) -> list[Call]:
     """Every call this record becomes, in the order it is sent."""
     build, source = record.build, record.source
-    path = f"/v1/objects/SoftwareBuild/{build.buildId}"
-    properties = _build_properties(build)
+    created = SoftwareBuild(
+        build_id=build.buildId,
+        name=build.name,
+        target=build.target,
+        git_commit=build.gitCommit,
+        artifact_digest=build.artifactDigest,
+        built_at=build.builtAt,
+        status="BUILT",
+    )
+
+    def given(value: Any) -> Any:
+        return UNSET if value is None else value
 
     calls = [
-        # Create only, guarded by If-None-Match. A build that has since advanced to
-        # SIM_PASSED or further must not be dragged back to BUILT by a re-submitted
-        # record, and a PUT replaces the whole object. S2 answers 409 when it already
-        # exists, which here means "already recorded", not a failure.
-        Call(
+        call(ADMIN, planned(lambda o: o.software_build.create(created)), tolerate_409=True),
+        call(
             ADMIN,
-            "PUT",
-            path,
-            {"properties": {**properties, "status": "BUILT"}},
-            headers={"If-None-Match": "*"},
-            tolerate_409=True,
+            planned(
+                lambda o: o.software_build.patch(
+                    build.buildId,
+                    name=build.name,
+                    target=build.target,
+                    git_commit=given(build.gitCommit),
+                    artifact_digest=given(build.artifactDigest),
+                    built_at=given(build.builtAt),
+                )
+            ),
         ),
-        # Then refresh the metadata without touching status. A PATCH merges, and S2
-        # does not audit a write that changes nothing, so this is free on a re-run.
-        Call(ADMIN, "PATCH", path, {"properties": properties}),
     ]
     calls += [
-        Call(ADMIN, "POST", f"{path}/links/implements", {"target_primary_key": key})
-        for key in build.implements
+        call(ADMIN, planned(lambda o, req=req: o.software_build.link_implements(build.buildId, req)))
+        for req in build.implements
     ]
 
     for run in record.testRuns:

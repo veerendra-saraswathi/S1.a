@@ -85,6 +85,20 @@ with its anomalies missing, and the verdict note can refer to them.
 run. S2 shows it to an approver and keeps it in the audit log, which is the only reason
 an auditor can get from a state change back to the bench or the pipeline that caused it.
 
+## Typed against the packs
+
+Every call is built through `src/s2_connectors/ontology.py`, a typed S2 client that S2's
+s2-codegen generates from S2's `core-fleet` pack and this repository's `drone-engineering`
+and `flight-compliance` packs. `plan()` returns the request a typed call would send
+without sending it, so `plan()` here stays pure. A property or parameter the packs do
+not define, a missing required one, or a value outside an enum fails when the plan is
+built, in the tests, not halfway through a submission. Timestamps are sent exactly as
+the document wrote them, so a re-sent document changes nothing.
+
+After changing a pack, run `make ontology-client` (it needs an S2 checkout, `S2_DIR`)
+and commit the result. The tests fail while the client is older than this repository's
+packs. `tools/close-flight/close.py` uses the same client.
+
 ## The build gate
 
 A build moves `BUILT` → `SIM_PASSED` → `BENCH_PASSED`, and only then can
