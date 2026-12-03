@@ -8,8 +8,20 @@
 #   the drone           not the one the flight is flownBy
 #   take-off, landing   more than 1 s from S2's first and last points above 1 m
 #   most height         more than 0.5 m from S2's maximum over the flight
-#   before, after       airborne in the two minutes either side: the flight was longer
+#   before, after       still airborne at the claimed take-off or landing: the last reading
+#                       before take-off, or the first after landing, was above 1 m, so the
+#                       flight was longer (S2 reads the two minutes either side)
+#   take-off, landing   not seen: no reading on the ground within 5 s before take-off
+#     unobserved        and within 5 s after landing
+#
+# Another sortie in those two minutes, with the drone on the ground between it and this
+# one, is another flight's: a drone may land, change batteries and fly again in less.
+#   a gap               more than 5 s without a reading during the flight
 #   no telemetry        S2 holds none over the flight, or has no telemetry store
+#
+# A summary cannot tell "nothing above 1 m" from "nothing at all", so the gaps S2 reports
+# (series max_gap_s, lead_gap_s, tail_gap_s) are what make "grounded" mean grounded. A
+# summary without them is unknown, and refused.
 #
 # Only S1.a's flight closer runs them: the caller must hold flight-closer, a role only the
 # closer's service account (Keycloak client s1a-closer) has. A flight closes from its
@@ -109,9 +121,44 @@ landing_matches if abs(time.parse_rfc3339_ns(flown_s2.above.last_at) - landed_ns
 
 height_matches if abs(s2_max - p.maxAltitudeM) <= height_tolerance_m
 
+# On the ground at take-off: nothing above 1 m in the two minutes before, or the last
+# reading came after the last one above 1 m (an earlier sortie, landed).
 grounded_before if before_s2.above.count == 0
 
+grounded_before if {
+	before_s2.above.count > 0
+	time.parse_rfc3339_ns(before_s2.above.last_at) < time.parse_rfc3339_ns(before_s2.last_at)
+}
+
+# 5 s: telemetry arrives at 1 Hz or faster, so a longer silence is data lost, not a pause.
+gap_limit_s := 5
+
+# The last reading before take-off is on the ground (grounded_before) and close to it.
+takeoff_observed if {
+	before_s2.count > 0
+	is_number(before_s2.tail_gap_s)
+	before_s2.tail_gap_s <= gap_limit_s
+}
+
+landing_observed if {
+	after_s2.count > 0
+	is_number(after_s2.lead_gap_s)
+	after_s2.lead_gap_s <= gap_limit_s
+}
+
+flight_unbroken if {
+	is_number(flown_s2.max_gap_s)
+	flown_s2.max_gap_s <= gap_limit_s
+}
+
+# On the ground at landing: nothing above 1 m in the two minutes after, or the first
+# reading came before the first one above 1 m (a later sortie, after landing).
 grounded_after if after_s2.above.count == 0
+
+grounded_after if {
+	after_s2.above.count > 0
+	time.parse_rfc3339_ns(after_s2.first_at) < time.parse_rfc3339_ns(after_s2.above.first_at)
+}
 
 # --- what was authorised, and whether it held --------------------------------------
 
@@ -223,16 +270,34 @@ deny contains sprintf("the closer says it gained at most %v m; S2's telemetry sh
 	not height_matches
 }
 
-deny contains "S2's telemetry shows the drone airborne in the two minutes before the claimed take-off: the flight began earlier" if {
+deny contains "S2's telemetry shows the drone still airborne just before the claimed take-off: the flight began earlier" if {
 	closing
 	s2_saw_it
 	not grounded_before
 }
 
-deny contains "S2's telemetry shows the drone airborne in the two minutes after the claimed landing: the flight ended later" if {
+deny contains "S2's telemetry shows the drone still airborne just after the claimed landing: the flight ended later" if {
 	closing
 	s2_saw_it
 	not grounded_after
+}
+
+deny contains sprintf("S2's telemetry does not show the drone on the ground within %v s before the claimed take-off: the take-off was not observed", [gap_limit_s]) if {
+	closing
+	s2_saw_it
+	not takeoff_observed
+}
+
+deny contains sprintf("S2's telemetry does not show the drone on the ground within %v s after the claimed landing: the landing was not observed", [gap_limit_s]) if {
+	closing
+	s2_saw_it
+	not landing_observed
+}
+
+deny contains sprintf("S2's telemetry has a gap of %v s during the flight as claimed, more than %v s: what the drone did then is unknown", [object.get(flown_s2, "max_gap_s", "unknown"), gap_limit_s]) if {
+	closing
+	s2_saw_it
+	not flight_unbroken
 }
 
 deny contains sprintf("it went outside its authorisation, so it must close with closeFlightWithExceedance, which records the occurrence: %s", [concat("; ", sort(exceedances))]) if {

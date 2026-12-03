@@ -73,9 +73,9 @@ seen_by_s2(params) := {
 	"properties": {},
 	"links": {},
 	"series": {
-		"flown": {"count": 120, "max": object.get(params, "maxAltitudeM", 0), "above": {"threshold": 1, "count": 100, "first_at": object.get(params, "takeoffAt", null), "last_at": object.get(params, "landedAt", null)}},
-		"before": {"count": 60, "max": 0.2, "above": {"threshold": 1, "count": 0, "first_at": null, "last_at": null}},
-		"after": {"count": 60, "max": 0.3, "above": {"threshold": 1, "count": 0, "first_at": null, "last_at": null}},
+		"flown": {"count": 120, "max": object.get(params, "maxAltitudeM", 0), "max_gap_s": 2, "lead_gap_s": 0, "tail_gap_s": 1, "above": {"threshold": 1, "count": 100, "first_at": object.get(params, "takeoffAt", null), "last_at": object.get(params, "landedAt", null)}},
+		"before": {"count": 60, "max": 0.2, "first_at": "2026-12-15T04:39:11Z", "last_at": "2026-12-15T04:41:08Z", "max_gap_s": 2, "lead_gap_s": 1, "tail_gap_s": 2, "above": {"threshold": 1, "count": 0, "first_at": null, "last_at": null}},
+		"after": {"count": 60, "max": 0.3, "first_at": "2026-12-15T04:44:32Z", "last_at": "2026-12-15T04:46:29Z", "max_gap_s": 2, "lead_gap_s": 2, "tail_gap_s": 1, "above": {"threshold": 1, "count": 0, "first_at": null, "last_at": null}},
 	},
 }
 
@@ -282,13 +282,29 @@ test_a_landing_within_a_second_is_tolerated if {
 }
 
 test_flying_before_the_claimed_take_off_is_refused if {
-	i := s2_shows(closing(flown), {"before": {"above": {"count": 3}}})
-	"S2's telemetry shows the drone airborne in the two minutes before the claimed take-off: the flight began earlier" in refused(i)
+	# Up until 04:41:08, the last reading before the claimed take-off: it took off earlier.
+	i := s2_shows(closing(flown), {"before": {"above": {"count": 40, "first_at": "2026-12-15T04:40:00Z", "last_at": "2026-12-15T04:41:08Z"}}})
+	"S2's telemetry shows the drone still airborne just before the claimed take-off: the flight began earlier" in refused(i)
 }
 
 test_flying_after_the_claimed_landing_is_refused if {
-	i := s2_shows(closing(flown), {"after": {"above": {"count": 1}}})
-	"S2's telemetry shows the drone airborne in the two minutes after the claimed landing: the flight ended later" in refused(i)
+	i := s2_shows(closing(flown), {"after": {"above": {"count": 1, "first_at": "2026-12-15T04:44:32Z", "last_at": "2026-12-15T04:44:32Z"}}})
+	"S2's telemetry shows the drone still airborne just after the claimed landing: the flight ended later" in refused(i)
+}
+
+test_an_earlier_flight_landed_before_take_off_is_another_flights if {
+	# Landed at 04:40:00, new batteries, off again at 04:41:10: two flights.
+	close.allow with input as s2_shows(closing(flown), {"before": {"above": {"count": 300, "first_at": "2026-12-15T04:39:11Z", "last_at": "2026-12-15T04:40:00Z"}}})
+}
+
+test_a_later_flight_after_landing_is_another_flights if {
+	close.allow with input as s2_shows(closing(flown), {"after": {"above": {"count": 300, "first_at": "2026-12-15T04:45:30Z", "last_at": "2026-12-15T04:46:29Z"}}})
+}
+
+test_airborne_without_its_times_is_refused if {
+	# Readings above 1 m that S2 cannot place: not shown to be on the ground.
+	i := s2_shows(closing(flown), {"before": {"above": {"count": 3}}})
+	"S2's telemetry shows the drone still airborne just before the claimed take-off: the flight began earlier" in refused(i)
 }
 
 test_no_telemetry_is_refused if {
@@ -311,4 +327,46 @@ test_another_drone_is_refused if {
 test_a_missing_drone_is_refused if {
 	i := object.union(closing(flown), {"context": {"drone": null}})
 	"DRN-0002 is not the drone this flight is flown by" in refused(i)
+}
+
+# --- gaps: nothing above 1 m is not the same as on the ground --------------------------
+
+test_a_gap_during_the_flight_is_refused if {
+	# Two flights with the drone off between them look like one with a hole in it.
+	i := s2_shows(closing(flown), {"flown": {"max_gap_s": 95.5}})
+	not close.allow with input as i
+	"S2's telemetry has a gap of 95.5 s during the flight as claimed, more than 5 s: what the drone did then is unknown" in refused(i)
+	not close.allow with input as s2_shows(closing_with_occurrence(object.union(flown, {"maxAltitudeM": 72.5})), {"flown": {"max_gap_s": 95.5}})
+}
+
+test_a_short_gap_is_tolerated if close.allow with input as s2_shows(closing(flown), {"flown": {"max_gap_s": 5}})
+
+test_a_take_off_from_silence_is_refused if {
+	# The first reading is already in the air: when it took off, and from where, is unknown.
+	i := s2_shows(closing(flown), {"before": {"count": 0, "max": null, "max_gap_s": 120, "lead_gap_s": 120, "tail_gap_s": 120}})
+	not close.allow with input as i
+	"S2's telemetry does not show the drone on the ground within 5 s before the claimed take-off: the take-off was not observed" in refused(i)
+}
+
+test_a_ground_reading_long_before_take_off_is_not_enough if {
+	i := s2_shows(closing(flown), {"before": {"tail_gap_s": 40}})
+	"S2's telemetry does not show the drone on the ground within 5 s before the claimed take-off: the take-off was not observed" in refused(i)
+}
+
+test_a_landing_into_silence_is_refused if {
+	# The last reading is still in the air: the drone may have flown on, unseen.
+	i := s2_shows(closing(flown), {"after": {"count": 0, "max": null, "max_gap_s": 120, "lead_gap_s": 120, "tail_gap_s": 120}})
+	not close.allow with input as i
+	"S2's telemetry does not show the drone on the ground within 5 s after the claimed landing: the landing was not observed" in refused(i)
+}
+
+test_a_summary_without_gaps_is_refused if {
+	# An S2 that does not report gaps cannot say the drone was on the ground.
+	i := json.remove(closing(flown), [
+		"context/drone/series/flown/max_gap_s",
+		"context/drone/series/before/tail_gap_s",
+		"context/drone/series/after/lead_gap_s",
+	])
+	not close.allow with input as i
+	count(refused(i)) == 3
 }

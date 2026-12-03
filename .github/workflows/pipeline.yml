@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: veerendra-saraswathi/S2
-          ref: phase2-action-executor
+          ref: main
           path: .s2
           sparse-checkout: |
             contracts

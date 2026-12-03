@@ -29,7 +29,17 @@ S2's policy lets record a track or close a flight. The audit chain shows the clo
 service, as the one who closed it.
 
 It refuses to close a flight it cannot see: no telemetry above 1 m in the window, height
-without the motors ever armed, or fewer than two positions while airborne.
+without the motors ever armed, or fewer than two positions while airborne. Nor does it
+guess across missing telemetry. More than 5 s without a reading (GAP) ends a sortie as
+surely as a reading on the ground, but it cannot say what the drone did then, so the
+closer refuses when:
+
+  the take-off was not observed   the first reading of the sortie is already above 1 m
+  the landing was not observed    the last one is still above 1 m (or the drone is still up)
+  telemetry breaks off            sorties on either side of a gap overlap the window: one
+                                  flight with a hole in it, or two back to back, is unknown
+
+S2's policy refuses the same cases from its own telemetry (series gaps).
 """
 
 from __future__ import annotations
@@ -39,6 +49,7 @@ import importlib.util
 import os
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
@@ -63,6 +74,7 @@ def _load_ontology() -> Any:
 ontology = _load_ontology()
 
 AIRBORNE_M = 1.0
+GAP = timedelta(seconds=5)  # longer without a reading is telemetry lost (S2's policy: gap_limit_s)
 MARGIN = timedelta(minutes=30)
 CHUNK = timedelta(minutes=5)  # at 10 Hz, 3,000 points: inside S2's 10,000 per read
 
@@ -151,6 +163,42 @@ def series(read: Callable[..., Any], name: str, drone: str, start: datetime, end
     return points
 
 
+@dataclass
+class Sortie:
+    """A run of readings above AIRBORNE_M, ended by a reading on the ground or by a gap."""
+
+    stretch: int  # which stretch of unbroken telemetry (no gap over GAP) it lies in
+    seen_up: bool  # a reading on the ground came just before it: the take-off was observed
+    seen_down: bool = False  # and one just after it: the landing was observed
+    points: list[tuple[datetime, float]] = field(default_factory=list)
+
+
+def sorties(height: list[tuple[datetime, float]]) -> tuple[list[Sortie], list[tuple[datetime, datetime]]]:
+    """The sorties in a height series, and the gaps (more than GAP without a reading) in it."""
+    out: list[Sortie] = []
+    gaps: list[tuple[datetime, datetime]] = []
+    current: Sortie | None = None
+    stretch = 0
+    previous: datetime | None = None
+    for t, h in height:
+        if previous is not None and t - previous > GAP:
+            gaps.append((previous, t))
+            stretch += 1
+            current = None  # ended by the gap: its landing was not seen
+        if h <= AIRBORNE_M:
+            if current is not None:
+                current.seen_down = True
+                current = None
+        else:
+            if current is None:
+                # The reading before, if any in this stretch, was on the ground.
+                current = Sortie(stretch, seen_up=previous is not None and t - previous <= GAP)
+                out.append(current)
+            current.points.append((t, h))
+        previous = t
+    return out, gaps
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("flight")
@@ -188,19 +236,11 @@ def close(onto: Any, flight: str) -> None:
     print(f"  read {len(height)} height and {len(armed)} armed points from {iso(lo)} to {iso(hi)}")
 
     # The same drone may fly other sorties in the margins, before or after this flight.
-    # Split the telemetry into sorties wherever it was back on the ground, and keep those
-    # that overlap this flight's window. One that began before the window opened is still
-    # this flight, taking off early; one that ended before it opened is another flight's.
-    sorties: list[list[tuple[datetime, float]]] = []
-    for t, h in height:
-        if h <= AIRBORNE_M:
-            if sorties and sorties[-1]:
-                sorties.append([])
-            continue
-        if not sorties:
-            sorties.append([])
-        sorties[-1].append((t, h))
-    sorties = [s for s in sorties if s and s[-1][0] >= start and s[0][0] <= end]
+    # Keep the sorties that overlap this flight's window. One that began before the window
+    # opened is still this flight, taking off early; one that ended before it opened is
+    # another flight's.
+    found_sorties, gaps = sorties(height)
+    in_window = [s for s in found_sorties if s.points[-1][0] >= start and s.points[0][0] <= end]
 
     # One sortie, one flight: leave out any the drone's other closed flights already hold.
     held = [
@@ -208,15 +248,41 @@ def close(onto: Any, flight: str) -> None:
         for o in onto.commercial_drone.flights(drone)
         if o.flight_id != flight and o.takeoff_at and o.landed_at
     ]
-    kept = [s for s in sorties if not any(a <= s[-1][0] and s[0][0] <= b for a, b in held)]
-    if len(kept) < len(sorties):
-        print(f"  {len(sorties) - len(kept)} sortie(s) in the window already closed under another flight; left out")
-    sorties = kept
-    up = [point for s in sorties for point in s]
-    if not up:
+    kept = [s for s in in_window if not any(a <= s.points[-1][0] and s.points[0][0] <= b for a, b in held)]
+    if len(kept) < len(in_window):
+        print(f"  {len(in_window) - len(kept)} sortie(s) in the window already closed under another flight; left out")
+    if not kept:
         sys.exit(f"no height above {AIRBORNE_M} m overlapping the planned window: no flight to close")
-    if len(sorties) > 1:
-        print(f"  {len(sorties)} separate sorties overlap the window; closing them as one flight")
+
+    # Telemetry lost between them: one flight with a hole in it, or two back to back. The
+    # closer cannot tell, and S2 would refuse the gap, so it does not guess.
+    if len({s.stretch for s in kept}) > 1:
+        lost = [
+            f"nothing from {iso(a)} to {iso(b)} ({(b - a).total_seconds():g} s)"
+            for a, b in gaps
+            if kept[0].points[0][0] < b and a < kept[-1].points[-1][0]
+        ]
+        sys.exit(
+            "the drone's telemetry over the window breaks off: " + "; ".join(lost) + ". Whether that is one "
+            "flight or several is unknown, so refusing to close. If a sortie is another flight's, close that "
+            "flight first."
+        )
+    first, last = kept[0], kept[-1]
+    if not first.seen_up:
+        t, h = first.points[0]
+        sys.exit(
+            f"the telemetry begins at {iso(t)} with the drone already {h:g} m up: the take-off was not "
+            "observed, so refusing to close"
+        )
+    if not last.seen_down:
+        t, h = last.points[-1]
+        sys.exit(
+            f"the telemetry stops at {iso(t)} with the drone still {h:g} m up: the landing was not "
+            "observed, so refusing to close"
+        )
+    if len(kept) > 1:
+        print(f"  {len(kept)} sorties overlap the window, with the drone on the ground between; closing them as one flight")
+    up = [point for s in kept for point in s.points]
     takeoff, landed = up[0][0], up[-1][0]
     if not any(v >= 1 for t, v in armed if takeoff - timedelta(minutes=1) <= t <= landed):
         sys.exit("height without the motors ever armed: not a flight, refusing to close")

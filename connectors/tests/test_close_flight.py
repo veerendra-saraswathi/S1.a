@@ -52,12 +52,11 @@ class FakeS2:
     def __init__(self, peak_m: float) -> None:
         self.calls: list[tuple[str, str, Any]] = []
         self.actions: list[tuple[str, dict[str, Any], str | None]] = []
-        # On the ground until 10:05, up to `peak_m` at 10:12, down at 10:20; one point every 30 s.
-        self.height = []
-        for i in range(0, 60):
-            t = T0 + timedelta(seconds=30 * i)
-            up = T0 + timedelta(minutes=5) < t < T0 + timedelta(minutes=20)
-            self.height.append((t, peak_m * (1 - abs((t - T0).total_seconds() - 720) / 420) if up else 0.0))
+        self.others: list[dict[str, Any]] = []  # the drone's other flights
+        # One point every 2 s for an hour. On the ground until 10:05, up to `peak_m` at
+        # 10:12, down by 10:19; above 1 m (at 100 m peak) from 10:05:06 to 10:18:54.
+        self.height = [(T0 + timedelta(seconds=2 * i), 0.0) for i in range(1800)]
+        self.sortie(720, 420, peak_m)
         self.flight = obj(
             "Flight",
             "FLT-1",
@@ -72,6 +71,16 @@ class FakeS2:
                 "plannedArea": AREA,
             },
         )
+
+    def sortie(self, at_s: float, half_s: float, peak_m: float) -> None:
+        """A climb to `peak_m` at T0 + at_s and back, over half_s either side."""
+        self.height = [
+            (t, max(h, peak_m * (1 - abs((t - T0).total_seconds() - at_s) / half_s))) for t, h in self.height
+        ]
+
+    def lose(self, from_s: float, to_s: float) -> None:
+        """No telemetry from T0 + from_s to T0 + to_s: the drone off, or the link lost."""
+        self.height = [(t, h) for t, h in self.height if not from_s <= (t - T0).total_seconds() < to_s]
 
     def _window(self, query: dict[str, Any]) -> tuple[datetime, datetime]:
         return datetime.fromisoformat(query["start"]), datetime.fromisoformat(query["end"])
@@ -102,7 +111,7 @@ class FakeS2:
                 )
             ]
         if path == f"{drone}/links/flights":
-            return [self.flight]  # this flight only: nothing else holds a sortie
+            return [self.flight, *self.others]
         if path in (f"{drone}/timeseries/relativeAltitude", f"{drone}/timeseries/armed"):
             lo, hi = self._window(query)
             armed = path.endswith("armed")
@@ -150,15 +159,15 @@ def test_a_flight_inside_its_authorisation_is_closed(closer: Any) -> None:
     closer.close(closer.ontology.Ontology(s2), "FLT-1")
     (track, params, key), (close, flown, close_key) = s2.actions
     assert (track, key) == ("recordTrack", "record-track:FLT-1")
-    assert params["trackId"] == "TRK-FLT-1" and params["flightId"] == "FLT-1" and params["pointCount"] == 27
-    assert params["path"]["type"] == "LineString" and params["firstAt"] == "2026-12-01T10:05:30Z"
+    assert params["trackId"] == "TRK-FLT-1" and params["flightId"] == "FLT-1" and params["pointCount"] == 415
+    assert params["path"]["type"] == "LineString" and params["firstAt"] == "2026-12-01T10:05:06Z"
     assert (close, close_key) == ("closeFlight", "close-flight:FLT-1")
     assert flown == {
         "flightId": "FLT-1",
         "droneId": "DRN-1",
         "trackId": "TRK-FLT-1",
-        "takeoffAt": "2026-12-01T10:05:30.000Z",
-        "landedAt": "2026-12-01T10:18:30.000Z",
+        "takeoffAt": "2026-12-01T10:05:06.000Z",
+        "landedAt": "2026-12-01T10:18:54.000Z",
         "maxAltitudeM": 100.0,
     }
 
@@ -178,3 +187,62 @@ def test_a_flight_not_authorised_is_refused(closer: Any) -> None:
     with pytest.raises(SystemExit, match="FLT-1 is FLOWN: only an AUTHORISED flight is closed"):
         closer.close(closer.ontology.Ontology(s2), "FLT-1")
     assert s2.actions == []
+
+
+# --- gaps: the closer does not guess across missing telemetry ---------------------------
+
+
+def refused(closer: Any, s2: FakeS2, match: str) -> None:
+    with pytest.raises(SystemExit, match=match):
+        closer.close(closer.ontology.Ontology(s2), "FLT-1")
+    assert s2.actions == []
+
+
+def test_back_to_back_flights_are_not_merged(closer: Any) -> None:
+    # Landed by 10:19 and switched off; on again at 10:24 for a second flight to 10:28.
+    s2 = FakeS2(peak_m=100.0)
+    s2.lose(20 * 60, 24 * 60)
+    s2.sortie(26 * 60, 120, 50.0)
+    lost = r"breaks off: nothing from 2026-12-01T10:19:58.000Z to 2026-12-01T10:24:00.000Z \(242 s\)"
+    refused(closer, s2, lost)
+
+    # Once the second flight is closed under its own record, this one closes alone.
+    second = s2.flight["properties"] | {
+        "flightId": "FLT-2",
+        "status": "FLOWN",
+        "takeoffAt": iso(T0 + timedelta(seconds=1442)),
+        "landedAt": iso(T0 + timedelta(seconds=1678)),
+    }
+    s2.others.append(obj("Flight", "FLT-2", second))
+    closer.close(closer.ontology.Ontology(s2), "FLT-1")
+    _, (close, flown, _) = s2.actions
+    assert close == "closeFlight" and flown["landedAt"] == "2026-12-01T10:18:54.000Z"
+    assert flown["maxAltitudeM"] == 100.0
+
+
+def test_a_gap_during_the_flight_is_refused(closer: Any) -> None:
+    s2 = FakeS2(peak_m=100.0)
+    s2.lose(600, 640)  # 42 s between readings, about 70 m up
+    refused(closer, s2, r"nothing from 2026-12-01T10:09:58.000Z to 2026-12-01T10:10:40.000Z \(42 s\)")
+
+
+def test_a_gap_of_up_to_five_seconds_is_tolerated(closer: Any) -> None:
+    s2 = FakeS2(peak_m=100.0)
+    s2.lose(600, 604)  # 6 s between readings: too long
+    refused(closer, s2, "breaks off")
+    s2 = FakeS2(peak_m=100.0)
+    s2.lose(700, 702)  # 4 s: one reading missed
+    closer.close(closer.ontology.Ontology(s2), "FLT-1")
+    assert s2.actions[-1][0] == "closeFlight"
+
+
+def test_an_unobserved_take_off_is_refused(closer: Any) -> None:
+    s2 = FakeS2(peak_m=100.0)
+    s2.lose(0, 480)  # the link came up at 10:08, with the drone already in the air
+    refused(closer, s2, r"begins at 2026-12-01T10:08:00.000Z with the drone already .* m up: the take-off")
+
+
+def test_an_unobserved_landing_is_refused(closer: Any) -> None:
+    s2 = FakeS2(peak_m=100.0)
+    s2.lose(900, 3600)  # nothing after 10:15
+    refused(closer, s2, r"stops at 2026-12-01T10:14:58.000Z with the drone still .* m up: the landing")
