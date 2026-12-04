@@ -75,10 +75,20 @@ seconds. A failure is logged once, and the link counts as connected only when by
 | `-tenant` | `S2_TENANT` | S2's local dev tenant | Tenant UUID in the topic |
 | `-object-type` | `GATEWAY_OBJECT_TYPE` | `CommercialDrone` | S2 object type |
 | `-vehicles` | `GATEWAY_VEHICLES` | none | `1=DRN-0001,2=DRN-0002`; unmapped systems publish as `MAV-<id>` |
-| `-rate-hz` | | `1` | Messages per vehicle per second, up to 50. Use 10 or more for bench work |
+| `-rate-hz` | | `1` | Messages per vehicle per second, up to 50. Use 10 or more for bench work. A sample waits up to `1/rate-hz` for its tick, so the 500 ms storage budget needs 2 or more; the benchmark runs 10 |
+| `-buffer` | | `60s` | Telemetry held while the broker is unreachable; older messages are dropped and counted (below) |
 | `-client-id` | `GATEWAY_CLIENT_ID` | `mavlink-gateway` | MQTT client id; must be unique per gateway |
 | `-dry-run` | | off | Print `topic payload` lines, do not connect |
 | `-status-addr` | `GATEWAY_STATUS_ADDR` | off | Serve `GET /vehicles` here, e.g. `127.0.0.1:14560`: each vehicle's last HEARTBEAT (armed, system state, when heard). Read-only. The node's S.1apo agent reads it and will not stop this gateway while one of its vehicles is armed |
+
+## When the broker is unreachable
+
+Messages wait in memory, oldest first, for up to `-buffer` (60 s, as the design review
+decided). Past that the oldest are dropped, and the drops are counted. When the broker
+takes messages again, the held ones go first, in order, so the gap is replayed in time
+order. The 30-second status line shows `held=` and `dropped_unreachable=`, and so does
+the line printed on stopping. At QoS 0 a message counts as sent when the connection
+takes it, so one lost mid-write is not seen.
 
 ## What it publishes
 

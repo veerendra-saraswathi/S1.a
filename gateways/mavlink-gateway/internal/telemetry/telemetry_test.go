@@ -292,3 +292,42 @@ func TestVehiclesReportsArmedState(t *testing.T) {
 		t.Fatalf("a ground station was listed as a vehicle: %+v", v)
 	}
 }
+
+// The telemetry gateway's latency requirement (SW-TLM-002.1): 95% of samples are
+// stored within 500 ms of the time they were taken. Storage is S2's, so the whole
+// figure is measured end to end by the 100-drone benchmark (design review D1). The
+// gateway's share is the wait for its next publish tick plus the work at that tick.
+// At 10 Hz, as D1 runs it, the wait is at most 100 ms. This test checks the rest:
+// every sample received before a tick leaves at that tick, not a later one, and one
+// tick's work for 100 vehicles takes a small part of the budget.
+func TestAHundredVehiclesLeaveWithinTheGatewaysShareOfTheLatencyBudget(t *testing.T) {
+	const (
+		vehicles = 100
+		tick     = 100 * time.Millisecond // -rate-hz 10
+		budget   = 500 * time.Millisecond
+		share    = budget / 10 // what one tick's work may take
+	)
+	a := NewAggregator(Config{TenantID: tenant, ObjectType: "CommercialDrone"})
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	var slowest time.Duration
+	for n := 0; n < 10; n++ {
+		started := time.Now()
+		for id := 1; id <= vehicles; id++ {
+			f := attitude(uint32(60_000 + n*100))
+			f.SysID = uint8(id)
+			a.Apply(f, now)
+		}
+		out := a.Flush(now.Add(tick))
+		if took := time.Since(started); took > slowest {
+			slowest = took
+		}
+		if len(out) != vehicles {
+			t.Fatalf("tick %d published %d messages for %d vehicles: a sample waited past its tick", n, len(out), vehicles)
+		}
+		now = now.Add(tick)
+	}
+	if slowest > share {
+		t.Errorf("one tick for %d vehicles took %s; the gateway's share of the %s budget is %s", vehicles, slowest, budget, share)
+	}
+	t.Logf("slowest tick for %d vehicles: %s (wait for the tick at most %s)", vehicles, slowest, tick)
+}

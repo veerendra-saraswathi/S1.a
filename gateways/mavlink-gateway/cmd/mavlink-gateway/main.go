@@ -32,6 +32,7 @@ import (
 	"github.com/veerendra-saraswathi/S1.a/gateways/internal/mqtt"
 	"github.com/veerendra-saraswathi/S1.a/gateways/mavlink-gateway/internal/input"
 	"github.com/veerendra-saraswathi/S1.a/gateways/mavlink-gateway/internal/mavlink"
+	"github.com/veerendra-saraswathi/S1.a/gateways/mavlink-gateway/internal/outbox"
 	"github.com/veerendra-saraswathi/S1.a/gateways/mavlink-gateway/internal/telemetry"
 )
 
@@ -61,6 +62,8 @@ func main() {
 	rateHz := flag.Float64("rate-hz", 1, "messages published per vehicle per second")
 	dryRun := flag.Bool("dry-run", false, "print 'topic payload' lines to stdout instead of publishing")
 	clientID := flag.String("client-id", env("GATEWAY_CLIENT_ID", "mavlink-gateway"), "MQTT client id (unique per gateway)")
+	bufferFor := flag.Duration("buffer", 60*time.Second,
+		"how much telemetry to hold while the broker is unreachable; older messages are dropped and counted")
 	statusAddr := flag.String("status-addr", env("GATEWAY_STATUS_ADDR", ""),
 		"serve GET /vehicles (each vehicle's last HEARTBEAT: armed, state, when) on this address, e.g. 127.0.0.1:14560; off when empty")
 	flag.Parse()
@@ -73,6 +76,9 @@ func main() {
 	}
 	if *rateHz <= 0 || *rateHz > 50 {
 		log.Fatalf("-rate-hz must be in (0, 50], got %v", *rateHz)
+	}
+	if *bufferFor <= 0 {
+		log.Fatalf("-buffer must be positive, got %v", *bufferFor)
 	}
 	vehicleMap, err := parseVehicles(*vehicles)
 	if err != nil {
@@ -125,45 +131,53 @@ func main() {
 	defer report.Stop()
 	var published, failed uint64
 	var lastErr string
+	box := outbox.New(*bufferFor)
 
 	for {
 		select {
 		case <-ctx.Done():
 			s := stats.Load()
-			log.Printf("stopping: mavlink frames=%d bad_crc=%d undecoded=%d dropped=%d | published %d, failed %d",
-				s.Frames, s.BadCRC, s.Unknown, s.Dropped, published, failed)
+			log.Printf("stopping: mavlink frames=%d bad_crc=%d undecoded=%d dropped=%d | published %d, failed %d, unsent %d, dropped while unreachable %d",
+				s.Frames, s.BadCRC, s.Unknown, s.Dropped, published, failed, box.Len(), box.Dropped())
 			return
 		case now := <-publish.C:
 			for _, out := range agg.Flush(now) {
 				payload, err := json.Marshal(out.Message)
-				if err == nil {
-					if *dryRun {
-						_, err = fmt.Printf("%s %s\n", out.Topic, payload)
-					} else {
-						err = client.Publish(out.Topic, payload)
-					}
-				}
 				if err != nil {
 					failed++
-					if msg := err.Error(); msg != lastErr { // log a failure once, not once per message
-						log.Printf("publish failed: %v", err)
-						lastErr = msg
-					}
+					log.Printf("encode: %v", err)
 					continue
 				}
-				published++
-				if lastErr != "" {
-					log.Printf("publishing again")
-					lastErr = ""
+				box.Add(outbox.Message{Topic: out.Topic, Payload: payload, At: now})
+			}
+			// Oldest first; what the broker does not take waits for the next tick,
+			// up to -buffer, so a reconnect replays the gap in order.
+			send := func(topic string, payload []byte) error {
+				if *dryRun {
+					_, err := fmt.Printf("%s %s\n", topic, payload)
+					return err
 				}
+				return client.Publish(topic, payload)
+			}
+			sent, err := box.Drain(send)
+			published += uint64(sent)
+			if err != nil {
+				failed++
+				if msg := err.Error(); msg != lastErr { // log a failure once, not once per tick
+					log.Printf("publish failed, holding up to %s: %v", *bufferFor, err)
+					lastErr = msg
+				}
+			} else if lastErr != "" {
+				log.Printf("publishing again: %d held messages sent, %d dropped so far", sent, box.Dropped())
+				lastErr = ""
 			}
 			if client != nil {
 				client.KeepAlive()
 			}
 		case <-report.C:
 			s := stats.Load()
-			log.Printf("mavlink frames=%d bad_crc=%d undecoded=%d dropped=%d garbage_bytes=%d | mqtt published=%d failed=%d%s",
-				s.Frames, s.BadCRC, s.Unknown, s.Dropped, s.Garbage, published, failed, reboots(agg))
+			log.Printf("mavlink frames=%d bad_crc=%d undecoded=%d dropped=%d garbage_bytes=%d | mqtt published=%d failed=%d held=%d dropped_unreachable=%d%s",
+				s.Frames, s.BadCRC, s.Unknown, s.Dropped, s.Garbage, published, failed, box.Len(), box.Dropped(), reboots(agg))
 		}
 	}
 }
