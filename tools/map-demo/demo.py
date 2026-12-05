@@ -129,6 +129,27 @@ def record(stack: Any, minutes: int) -> str:
     return flight
 
 
+def running_gateways() -> list[str]:
+    """MAVLink gateways already running here, as "pid name" lines (by process name, so
+    this script's own --gateway argument does not count)."""
+    found = subprocess.run(
+        ["pgrep", "-lx", "mavlink-gateway"], capture_output=True, text=True, check=False
+    )
+    return [line for line in found.stdout.splitlines() if line.strip()]
+
+
+def refuse_if_running() -> None:
+    """Two gateways log in to the broker with the same client id and keep taking the
+    connection from each other, and two simulators send the same drones from two places."""
+    others = running_gateways()
+    if others:
+        listing = "\n".join(f"  {line}" for line in others)
+        sys.exit(
+            f"A MAVLink gateway is already running:\n{listing}\n"
+            "Stop it first (Ctrl-C in its terminal, or `pkill -f bin/mavlink-gateway`), then run the demo again."
+        )
+
+
 def free_udp_port(start: int) -> int:
     for port in range(start, start + 50):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -212,6 +233,7 @@ def main() -> None:
         line_buffering=True
     )  # in order with the simulator's lines, also into a file
 
+    refuse_if_running()  # before anything is recorded
     stack = flight_demo.Stack(args.api, args.token_url, args.client_id)
     flight = record(stack, args.minutes)
 
