@@ -3,7 +3,7 @@
 # dependencies = ["httpx>=0.27"]
 # ///
 """The operations-map demo in one command: a permit and flight that fit the simulator,
-then the gateway and three simulated drones, until Ctrl-C.
+then the gateway, three simulated drones and the flight monitor, until Ctrl-C.
 
     make map-demo                        # 30 minutes, against the local S2 Compose stack
     make map-demo MINUTES=10
@@ -14,7 +14,10 @@ What the map then shows (http://localhost:5173/map):
                        ceilings: no alert. The flight's area is sized to the simulator's
                        270 m circle and its ceiling to the 70 m it flies at.
   Garuda-1, Garuda-3   flying with no flight planned for now: a breach each, to show
-                       what an alert looks like.
+                       what an alert looks like. The flight monitor
+                       (tools/flight-monitor) records each in S2 as a FlightAlert, in
+                       the Workshop's triage queue "openFlightBreaches"; --no-monitor
+                       leaves it out.
 
 The map judges each drone against its flight that started last, so this new flight
 replaces any earlier demo flight of DRN-0002 that still covers now (S2's alerts since
@@ -161,9 +164,9 @@ def free_udp_port(start: int) -> int:
     sys.exit(f"no free UDP port from {start}")
 
 
-def relay(stream: Any) -> None:
+def relay(stream: Any, name: str = "gateway") -> None:
     for line in stream:
-        print(f"  gateway: {line.rstrip()}")
+        print(f"  {name}: {line.rstrip()}")
 
 
 def start_gateway(binary: str, vehicles: str, port: int) -> subprocess.Popen[str]:
@@ -228,6 +231,9 @@ def main() -> None:
         "--port", type=int, default=14551, help="first UDP port to try for the gateway"
     )
     parser.add_argument("--minutes", type=int, default=30)
+    parser.add_argument(
+        "--no-monitor", action="store_true", help="do not run the flight monitor"
+    )
     args = parser.parse_args()
     sys.stdout.reconfigure(
         line_buffering=True
@@ -254,22 +260,42 @@ def main() -> None:
         ],
         cwd=ROOT,
     )
+    monitor = None
     try:
         check_positions(stack)
+        if not args.no_monitor:
+            monitor = subprocess.Popen(
+                ["uv", "run", "tools/flight-monitor/monitor.py"],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            threading.Thread(
+                target=relay, args=(monitor.stdout, "monitor"), daemon=True
+            ).start()
         print(
             "\nOpen http://localhost:5173/map (any dev user, e.g. operator):\n"
             f"  Garuda-2 flies {flight}: inside its area and permit, below {FLIGHT_CEILING_M:g} m, no alert\n"
-            "  Garuda-1 and Garuda-3 have no flight planned: a breach each\n"
+            "  Garuda-1 and Garuda-3 have no flight planned: a breach each"
+            + (
+                ""
+                if args.no_monitor
+                else ", recorded by the monitor within about 10 s\n"
+                "  (Triage, queue openFlightBreaches)"
+            )
+            + "\n"
             "Ctrl-C stops the drones and the gateway."
         )
         sim.wait()
     except KeyboardInterrupt:
         pass
     finally:
-        for process in (sim, gateway):
+        running = [p for p in (monitor, sim, gateway) if p is not None]
+        for process in running:
             if process.poll() is None:
                 process.send_signal(signal.SIGINT)
-        for process in (sim, gateway):
+        for process in running:
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:

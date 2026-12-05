@@ -59,6 +59,11 @@ jobs:
       - name: Evidence bundle verifier tests
         run: make test-evidence
 
+      # The flight monitor's rules hold the operations map's cases; an alert opens after two
+      # failing checks and closes after three clear ones.
+      - name: Flight monitor tests
+        run: make test-monitor
+
       - name: Build, test, fly SITL, write the record
         run: uv run tools/pipeline/pipeline.py --sitl dry
 

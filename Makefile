@@ -16,6 +16,7 @@
 #   make apply-compliance apply the flight-compliance pack to S2 (after make seed)
 #   make flight-demo      plan a flight: refused, record completed, then authorised
 #   make map-demo         the operations-map demo: a fitting permit and flight, the gateway and 3 simulated drones
+#   make monitor          record flight alerts in S2 from live telemetry, until Ctrl-C
 #   make close-flight FLIGHT=...  close an authorised flight from its telemetry
 #   make evidence FLIGHT=...      export a flight's evidence bundle; make verify-evidence BUNDLE=...
 #   make check-history            check the anchored audit history only grew, from the locked bucket
@@ -75,7 +76,7 @@ REPORT   ?= $(CONNECTORS)/examples/TR-HILS-0058.json
 RECORD   ?= $(CONNECTORS)/examples/BLD-FC-2026.11.4.json
 
 .DEFAULT_GOAL := help
-.PHONY: help soak test test-gateway test-gateway-linux test-connectors ontology-client check-contract test-policy test-compliance install-policy apply-compliance flight-demo map-demo close-flight evidence verify-evidence check-history test-evidence build build-can run run-dry \
+.PHONY: help soak test test-gateway test-gateway-linux test-connectors ontology-client check-contract test-policy test-compliance install-policy apply-compliance flight-demo map-demo monitor test-monitor close-flight evidence verify-evidence check-history test-evidence build build-can run run-dry \
         sim sitl-image sitl sitl-gw sitl-fly sitl-stop sitl-fleet sitl-fleet-gw sitl-fleet-fly sitl-fleet-stop pipeline pipeline-dry can-dry can-run can-golden bench bench-go seed seed-dry submit-bench submit-bench-dry submit-build submit-build-dry gate \
         golden lint fmt clean
 
@@ -128,6 +129,12 @@ MINUTES ?= 30
 
 map-demo: build  ## the operations-map demo: a permit and flight that fit the simulator, then the gateway and 3 drones (MINUTES=30)
 	uv run tools/map-demo/demo.py --gateway ./$(BIN) --vehicles $(VEHICLES) --minutes $(MINUTES)
+
+monitor:  ## record flight alerts in S2 (FlightAlert) from live telemetry, every 5 s until Ctrl-C; sends nothing to any vehicle
+	uv run tools/flight-monitor/monitor.py
+
+test-monitor:  ## the flight monitor's rules (the operations map's cases) and when it opens and closes an alert
+	uv run --quiet --with pytest pytest -q tools/flight-monitor
 
 close-flight:  ## close an authorised flight from its telemetry: make close-flight FLIGHT=FLT-DEMO-0002
 	@test -n "$(FLIGHT)" || { echo "set FLIGHT, e.g. make close-flight FLIGHT=FLT-DEMO-0002"; exit 1; }

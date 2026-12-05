@@ -214,6 +214,17 @@ DRN-0002's record from `make flight-demo` first. The map judges each drone again
 flight that started last, so the demo's new flight replaces earlier demo flights that
 still cover the current time.
 
+The demo also runs the flight monitor (`make monitor` on its own;
+[tools/flight-monitor](tools/flight-monitor/monitor.py)). Every 5 s it reads the whole
+fleet's positions and heights from S2, judges each live drone with the map's rules, and
+records what it finds in S2 as a FlightAlert. An alert opens after two failing checks in
+a row and closes after three clear ones, with the last time the condition held and the
+worst value seen. Open alerts appear in the Workshop's triage queues
+(`openFlightBreaches`, `openFlightWarnings`), where an operator acknowledges them. The
+monitor signs in as its own service account, `s1a-monitor` (`make dev-monitor-client` in
+S2 on an older stack). It only reads telemetry and records alerts: nothing is sent to any
+vehicle.
+
 For the bench side, `make can-dry` runs a simulated DroneCAN gimbal rig through the CAN
 gateway and prints what it would publish; `make can-run` publishes it live.
 
