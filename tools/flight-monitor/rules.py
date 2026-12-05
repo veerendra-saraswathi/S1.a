@@ -1,8 +1,9 @@
 """The flight monitor's rules: what a live drone is doing that its flight record does not allow.
 
-A port of the operations map's display checks (S2 apps/workshop-ui/src/lib/alerts.ts), so
-the monitor and the map say the same thing about the same drone; test_rules.py holds the
-map's cases. Standard library only. Nothing here sends anything to a vehicle.
+These began as the operations map's display checks in S2's Workshop; since the monitor
+records its findings as FlightAlert objects, the map shows those and runs none of these
+itself, so this is the one place they live. test_rules.py keeps the map's original cases.
+Standard library only. Nothing here sends anything to a vehicle.
 
     reporting_alerts(fix)               a live drone that has stopped reporting
     flight_alerts(fix, context, now)    a flying drone against its flight, plan and permit

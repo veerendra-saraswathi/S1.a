@@ -1,4 +1,4 @@
-"""The monitor's rules, held to the operations map's own cases (S2 apps/workshop-ui/src/lib/alerts.test.ts).
+"""The monitor's rules, held to the cases the operations map was first written against.
 
 make test-monitor
 """
