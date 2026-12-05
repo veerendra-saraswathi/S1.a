@@ -210,8 +210,9 @@ simulator's circle and height, starts the gateway on the first free UDP port fro
 (a ground station such as QGroundControl holds 14550), and flies three simulated drones
 for `MINUTES` (30 by default) until Ctrl-C. On the map Garuda-2 flies within its plan and
 permit, while Garuda-1 and Garuda-3, with no flight planned, each show a breach. It needs
-DRN-0002's record from `make flight-demo` first. While another flight of DRN-0002 also
-covers the current time, the map may judge Garuda-2 against that one; the demo says so.
+DRN-0002's record from `make flight-demo` first. The map judges each drone against its
+flight that started last, so the demo's new flight replaces earlier demo flights that
+still cover the current time.
 
 For the bench side, `make can-dry` runs a simulated DroneCAN gimbal rig through the CAN
 gateway and prints what it would publish; `make can-run` publishes it live.

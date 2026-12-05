@@ -16,6 +16,10 @@ What the map then shows (http://localhost:5173/map):
   Garuda-1, Garuda-3   flying with no flight planned for now: a breach each, to show
                        what an alert looks like.
 
+The map judges each drone against its flight that started last, so this new flight
+replaces any earlier demo flight of DRN-0002 that still covers now (S2's alerts since
+"Judge a drone against the flight that started last").
+
 It needs DRN-0002's record from `make flight-demo` (registration, certificates,
 insurance, inspection, cleared build), as the pre-flight gate asks for them. Nothing is
 sent to any vehicle: the simulator is synthetic MAVLink, and the gateway only receives.
@@ -125,40 +129,6 @@ def record(stack: Any, minutes: int) -> str:
     return flight
 
 
-def warn_overlaps(stack: Any, flight: str) -> None:
-    """The map judges a drone against one flight planned for now; others can win."""
-    response = stack.client.get(
-        f"/v1/objects/CommercialDrone/{DRONE}/links/flights",
-        headers=stack.headers("operator"),
-    )
-    if response.status_code != 200:
-        return
-    now = datetime.now(UTC)
-    others = []
-    for f in response.json():
-        p = f["properties"]
-        try:
-            start, end = (
-                datetime.fromisoformat(str(p[k]))
-                for k in ("plannedStart", "plannedEnd")
-            )
-        except (KeyError, ValueError):
-            continue
-        if (
-            f["primary_key"] != flight
-            and p.get("status") != "REFUSED"
-            and start <= now < end
-        ):
-            others.append(f"{f['primary_key']} (until {end:%H:%M} UTC)")
-    if others:
-        print(
-            f"\nNote: {DRONE} has other flights planned for now: {', '.join(others)}."
-        )
-        print(
-            "The map may judge Garuda-2 against one of those instead; run again after they end for a clean demo."
-        )
-
-
 def free_udp_port(start: int) -> int:
     for port in range(start, start + 50):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -244,7 +214,6 @@ def main() -> None:
 
     stack = flight_demo.Stack(args.api, args.token_url, args.client_id)
     flight = record(stack, args.minutes)
-    warn_overlaps(stack, flight)
 
     port = free_udp_port(args.port)
     print(f"\nGateway on UDP {port}, three simulated drones for {args.minutes} min")
