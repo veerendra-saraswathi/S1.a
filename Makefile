@@ -153,7 +153,7 @@ install-policy:  ## copy the build gate's policy and the regulatory profile into
 	@test -d $(S2_DIR)/policies/s2/actions || { echo "no S2 checkout at $(S2_DIR); set S2_DIR"; exit 1; }
 	cp $(POLICY) $(S2_DIR)/policies/s2/actions/
 	mkdir -p $(S2_DIR)/policies/s2/compliance
-	cp $(COMPLIANCE)/india.rego $(COMPLIANCE)/profile.rego $(COMPLIANCE)/authorise.rego $(COMPLIANCE)/close.rego $(S2_DIR)/policies/s2/compliance/
+	cp $(COMPLIANCE)/india.rego $(COMPLIANCE)/profile.rego $(COMPLIANCE)/authorise.rego $(COMPLIANCE)/close.rego $(COMPLIANCE)/monitor.rego $(S2_DIR)/policies/s2/compliance/
 	@echo "installed. Now: cd $(S2_DIR) && make policy-reload (S2's OPA serves a bundle with a revision, not the files)"
 
 build:  ## compile the MAVLink gateway to bin/mavlink-gateway

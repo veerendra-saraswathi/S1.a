@@ -21,12 +21,16 @@
 # 0.7.0 has S2 compute the figures: both close actions name the drone, and their policy
 # context asks S2 for its height above take-off over the claimed flight and the two minutes
 # either side. close.rego judges on S2's figures, and refuses the closer's if they differ.
+# 0.8.0 records alerts: S1.a's flight monitor opens a FlightAlert when a flying drone
+# breaks its plan or permit (or flies with none) and closes it when it stops. Only the
+# monitor's service account opens and closes them (flight-monitor, monitor.rego); an
+# operator acknowledges them. Nothing here, or in the monitor, is sent to a vehicle.
 #
 # Apply it to a running S2 engine (needs core-fleet and drone-engineering first):
 #   make apply-compliance
 
 name: flight-compliance
-version: 0.7.0
+version: 0.8.0
 description: Registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
 requires: [core-fleet, drone-engineering]
 
@@ -201,6 +205,42 @@ object_types:
       - {api_name: occurredAt, display_name: Occurred at, data_type: timestamp, is_required: true}
       - {api_name: reportedToAuthorityOn, display_name: Reported to the authority on, data_type: date}
 
+  - api_name: FlightAlert
+    display_name: Flight alert
+    description: >-
+      A flying drone outside what was planned or permitted for it, or flying with no flight
+      planned, as S1.a's flight monitor saw it: when it began and ended, where, and the
+      worst value. Display and record only; nothing is sent to the vehicle.
+    ui: {icon: alert-circle, color: "#C2410C"}
+    properties:
+      - {api_name: alertId, display_name: Alert ID, data_type: string, is_primary_key: true}
+      - {api_name: message, display_name: Message, data_type: string, is_title: true, is_required: true}
+      - api_name: code
+        display_name: Code
+        data_type: string
+        is_required: true
+        constraints:
+          enum: [NOT_REPORTING, NO_FLIGHT, OUTSIDE_TIME, NOT_AUTHORISED, OUTSIDE_PLANNED_AREA, PERMIT_NOT_GRANTED, OUTSIDE_PERMIT_WINDOW, OUTSIDE_PERMIT_AREA, ABOVE_CEILING]
+      - api_name: severity
+        display_name: Severity
+        data_type: string
+        is_required: true
+        constraints: {enum: [BREACH, WARNING]}
+      - api_name: status
+        display_name: Status
+        data_type: string
+        is_required: true
+        constraints: {enum: [OPEN, CLOSED]}
+      - {api_name: droneId, display_name: Drone, data_type: string, is_required: true}
+      - {api_name: flightId, display_name: Flight, data_type: string}
+      - {api_name: permitId, display_name: Permit, data_type: string}
+      - {api_name: firstAt, display_name: First seen, data_type: timestamp, is_required: true}
+      - {api_name: lastAt, display_name: Last seen, data_type: timestamp}
+      - {api_name: where, display_name: Where first seen, data_type: geoshape}
+      - {api_name: worstValue, display_name: Worst value, data_type: double}
+      - {api_name: acknowledged, display_name: Acknowledged, data_type: boolean}
+      - {api_name: acknowledgeNote, display_name: Acknowledgement note, data_type: string}
+
 link_types:
   - api_name: registers
     display_name: registers
@@ -309,6 +349,22 @@ link_types:
 # Entering a registration, certificate or policy needs a second person, so no one person
 # both enters a certificate and checks it. None of these is open to agents: an agent may
 # not put a certificate on the record.
+  - api_name: raisedFor
+    display_name: raised for
+    reverse_api_name: flightAlerts
+    reverse_display_name: flight alerts
+    source_object_type: FlightAlert
+    target_object_type: CommercialDrone
+    cardinality: many_to_one
+
+  - api_name: alertOn
+    display_name: alert on
+    reverse_api_name: alerts
+    reverse_display_name: alerts
+    source_object_type: FlightAlert
+    target_object_type: Flight
+    cardinality: many_to_one
+
 action_types:
   - api_name: recordRegistration
     display_name: Record registration
@@ -844,6 +900,126 @@ action_types:
 # resolved each time the queue is read. Lapsed certificates are not queued: renewing one
 # leaves the old record lapsed for good. The aircraft's compliance page shows them, and
 # the pre-flight gate refuses any flight that needs one.
+  - api_name: openFlightAlert
+    display_name: Open flight alert
+    description: Record that a flying drone has broken its flight's plan or permit. The flight monitor's alone.
+    target_object_type: FlightAlert
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [alertId, droneId, flightId, code, severity, message, firstAt]
+      properties:
+        alertId: {type: string, minLength: 1}
+        droneId: {type: string, minLength: 1}
+        code: {type: string, minLength: 1}
+        severity: {type: string, enum: [BREACH, WARNING]}
+        message: {type: string, minLength: 1}
+        firstAt: {type: string, format: date-time}
+        where: {type: object}
+        flightId: {type: string, minLength: 1}
+        permitId: {type: string, minLength: 1}
+    policy_path: s2/compliance/monitor  # the monitor's alone
+    edits:
+      - op: create_object
+        object_type: FlightAlert
+        target: "{{ params.alertId }}"
+        assign:
+          message: "{{ params.message }}"
+          code: "{{ params.code }}"
+          severity: "{{ params.severity }}"
+          status: OPEN
+          droneId: "{{ params.droneId }}"
+          flightId: "{{ params.flightId }}"
+          permitId: "{{ params.permitId }}"
+          firstAt: "{{ params.firstAt }}"
+          where: "{{ params.where }}"
+      - op: create_link
+        object_type: FlightAlert
+        target: "{{ params.alertId }}"
+        link_type: raisedFor
+        link_target: "{{ params.droneId }}"
+      - op: create_link
+        object_type: FlightAlert
+        target: "{{ params.alertId }}"
+        link_type: alertOn
+        link_target: "{{ params.flightId }}"
+
+  - api_name: openDroneAlert
+    display_name: Open drone alert
+    description: Record that a drone is flying with no flight planned for now. The flight monitor's alone.
+    target_object_type: FlightAlert
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [alertId, droneId, code, severity, message, firstAt]
+      properties:
+        alertId: {type: string, minLength: 1}
+        droneId: {type: string, minLength: 1}
+        code: {type: string, minLength: 1}
+        severity: {type: string, enum: [BREACH, WARNING]}
+        message: {type: string, minLength: 1}
+        firstAt: {type: string, format: date-time}
+        where: {type: object}
+    policy_path: s2/compliance/monitor
+    edits:
+      - op: create_object
+        object_type: FlightAlert
+        target: "{{ params.alertId }}"
+        assign:
+          message: "{{ params.message }}"
+          code: "{{ params.code }}"
+          severity: "{{ params.severity }}"
+          status: OPEN
+          droneId: "{{ params.droneId }}"
+          firstAt: "{{ params.firstAt }}"
+          where: "{{ params.where }}"
+      - op: create_link
+        object_type: FlightAlert
+        target: "{{ params.alertId }}"
+        link_type: raisedFor
+        link_target: "{{ params.droneId }}"
+
+  - api_name: closeFlightAlert
+    display_name: Close flight alert
+    description: Record that a drone is back inside what was planned and permitted, or has landed, with when it was last seen outside and the worst value. The flight monitor's alone.
+    target_object_type: FlightAlert
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [alertId, lastAt]
+      properties:
+        alertId: {type: string, minLength: 1}
+        lastAt: {type: string, format: date-time}
+        worstValue: {type: number}
+    policy_path: s2/compliance/monitor
+    edits:
+      - op: modify_object
+        object_type: FlightAlert
+        target: "{{ params.alertId }}"
+        assign:
+          status: CLOSED
+          lastAt: "{{ params.lastAt }}"
+          worstValue: "{{ params.worstValue }}"
+
+  - api_name: acknowledgeFlightAlert
+    display_name: Acknowledge flight alert
+    description: Record that someone has seen the alert and what they did about it. Who and when are in the audit log.
+    target_object_type: FlightAlert
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [alertId, note]
+      properties:
+        alertId: {type: string, minLength: 1}
+        note: {type: string, minLength: 1}
+    edits:
+      - op: modify_object
+        object_type: FlightAlert
+        target: "{{ params.alertId }}"
+        assign:
+          acknowledged: true
+          acknowledgeNote: "{{ params.note }}"
+
 triage_rules:
   - api_name: insuranceExpiringSoon
     display_name: Insurance expiring within 30 days
@@ -880,3 +1056,23 @@ triage_rules:
     when:
       - {property: status, op: eq, value: AUTHORISED}
       - {property: plannedEnd, op: lt, value: {days_from_now: 0}}
+
+  - api_name: openFlightBreaches
+    display_name: Drones in breach now
+    description: Flying drones outside their flight's time, area, permit or ceiling, or with no flight planned, as the flight monitor sees them. Contact the pilot; acknowledge with what was done.
+    object_type: FlightAlert
+    severity: critical
+    when:
+      - {property: status, op: eq, value: OPEN}
+      - {property: severity, op: eq, value: BREACH}
+    actions: [acknowledgeFlightAlert]
+
+  - api_name: openFlightWarnings
+    display_name: Drone warnings now
+    description: Flying drones outside their planned area but inside their permit, or no longer reporting during a flight.
+    object_type: FlightAlert
+    severity: medium
+    when:
+      - {property: status, op: eq, value: OPEN}
+      - {property: severity, op: eq, value: WARNING}
+    actions: [acknowledgeFlightAlert]
