@@ -204,6 +204,16 @@ To fly a real autopilot's code instead, `make sitl` starts ArduCopter SITL in Do
 `make sitl-gw` carries its telemetry into S2 as DRN-0001, and `make sitl-fly` flies a
 short sortie; see [tools/sitl](tools/sitl/README.md).
 
+For the operations map in S2's Workshop, `make map-demo` does the whole demo in one
+command: it records a permit and an authorised flight for DRN-0002 sized to the
+simulator's circle and height, starts the gateway on the first free UDP port from 14551
+(a ground station such as QGroundControl holds 14550), and flies three simulated drones
+for `MINUTES` (30 by default) until Ctrl-C. On the map Garuda-2 flies within its plan and
+permit, while Garuda-1 and Garuda-3, with no flight planned, each show a breach. It needs
+DRN-0002's record from `make flight-demo` first. The map judges each drone against its
+flight that started last, so the demo's new flight replaces earlier demo flights that
+still cover the current time.
+
 For the bench side, `make can-dry` runs a simulated DroneCAN gimbal rig through the CAN
 gateway and prints what it would publish; `make can-run` publishes it live.
 
