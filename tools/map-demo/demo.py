@@ -1,0 +1,292 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["httpx>=0.27"]
+# ///
+"""The operations-map demo in one command: a permit and flight that fit the simulator,
+then the gateway and three simulated drones, until Ctrl-C.
+
+    make map-demo                        # 30 minutes, against the local S2 Compose stack
+    make map-demo MINUTES=10
+
+What the map then shows (http://localhost:5173/map):
+
+  Garuda-2 (DRN-0002)  flying inside its authorised flight and permit, below the
+                       ceilings: no alert. The flight's area is sized to the simulator's
+                       270 m circle and its ceiling to the 70 m it flies at.
+  Garuda-1, Garuda-3   flying with no flight planned for now: a breach each, to show
+                       what an alert looks like.
+
+It needs DRN-0002's record from `make flight-demo` (registration, certificates,
+insurance, inspection, cleared build), as the pre-flight gate asks for them. Nothing is
+sent to any vehicle: the simulator is synthetic MAVLink, and the gateway only receives.
+
+The gateway listens on the first free UDP port from 14551 up, so a ground station
+(QGroundControl and others listen on 14550) does not take the simulator's packets.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import math
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# Reuse the flight demo's stack client, record and authorisation.
+_spec = importlib.util.spec_from_file_location(
+    "flight_demo", ROOT / "tools/flight-demo/flight.py"
+)
+flight_demo = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(flight_demo)  # type: ignore[union-attr]
+
+# tools/mavlink-sim/sim.py: drone N circles BASE at 150 + 60 N metres, at 40 + 15 N metres
+# above take-off. DRN-0002 is system id 2: a 270 m circle at 70 m.
+SIM_BASE = (17.4401, 78.3489)  # lat, lon
+SIM_RADIUS_M = {1: 210.0, 2: 270.0, 3: 330.0}
+SIM_HEIGHT_M = {1: 55.0, 2: 70.0, 3: 85.0}
+DRONE, SYSID = flight_demo.DRONE, 2
+
+FLIGHT_HALF_M = SIM_RADIUS_M[SYSID] + 60  # the planned area: the circle with a margin
+PERMIT_HALF_M = SIM_RADIUS_M[SYSID] + 180  # the permit: wider than the plan
+FLIGHT_CEILING_M = SIM_HEIGHT_M[SYSID] + 20
+PERMIT_CEILING_M = 120
+
+
+def square(centre: tuple[float, float], half_m: float) -> dict[str, Any]:
+    lat, lon = centre
+    dlat, dlon = half_m / 111_320, half_m / (111_320 * math.cos(math.radians(lat)))
+    ring = [
+        [lon - dlon, lat - dlat],
+        [lon + dlon, lat - dlat],
+        [lon + dlon, lat + dlat],
+        [lon - dlon, lat + dlat],
+    ]
+    ring.append(ring[0])
+    return {
+        "type": "Polygon",
+        "coordinates": [[[round(x, 7), round(y, 7)] for x, y in ring]],
+    }
+
+
+def ts(t: datetime) -> str:
+    return t.isoformat().replace("+00:00", "Z")
+
+
+def record(stack: Any, minutes: int) -> str:
+    """A granted permit and an authorised flight for DRN-0002 that fit the simulator."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    flight = f"FLT-MAP-{now:%Y%m%d-%H%M%S}"
+    permit = f"AUTH-{flight}"
+    hours = max(1, math.ceil(minutes / 60))
+    print(
+        f"Record {flight} for {DRONE}: yellow zone, area +/-{FLIGHT_HALF_M:g} m, ceiling {FLIGHT_CEILING_M:g} m"
+    )
+    print(f"  permit {permit}: +/-{PERMIT_HALF_M:g} m, ceiling {PERMIT_CEILING_M} m")
+    stack.act(
+        "requestFlightAuthorisation",
+        {
+            "authorisationId": permit,
+            "zone": "YELLOW",
+            "area": square(SIM_BASE, PERMIT_HALF_M),
+            "ceilingM": PERMIT_CEILING_M,
+            "windowStart": ts(now - timedelta(minutes=5)),
+            "windowEnd": ts(now + timedelta(hours=hours, minutes=30)),
+        },
+    )
+    stack.act(
+        "recordPermissionGranted",
+        {"authorisationId": permit, "permissionRef": f"DEMO-{permit}"},
+    )
+    stack.act(
+        "planFlight",
+        {
+            **flight_demo.PLAN,
+            "flightId": flight,
+            "purpose": "Operations map demo (simulated drones)",
+            "plannedStart": ts(now),
+            "plannedEnd": ts(now + timedelta(hours=hours)),
+            "plannedCeilingM": FLIGHT_CEILING_M,
+            "plannedZone": "YELLOW",
+            "plannedArea": square(SIM_BASE, FLIGHT_HALF_M),
+        },
+    )
+    stack.act("attachAuthorisation", {"flightId": flight, "authorisationId": permit})
+    if not flight_demo.authorise(stack, "Request", flight, permit):
+        sys.exit("refused: run `make flight-demo` first to complete DRN-0002's record")
+    return flight
+
+
+def warn_overlaps(stack: Any, flight: str) -> None:
+    """The map judges a drone against one flight planned for now; others can win."""
+    response = stack.client.get(
+        f"/v1/objects/CommercialDrone/{DRONE}/links/flights",
+        headers=stack.headers("operator"),
+    )
+    if response.status_code != 200:
+        return
+    now = datetime.now(UTC)
+    others = []
+    for f in response.json():
+        p = f["properties"]
+        try:
+            start, end = (
+                datetime.fromisoformat(str(p[k]))
+                for k in ("plannedStart", "plannedEnd")
+            )
+        except (KeyError, ValueError):
+            continue
+        if (
+            f["primary_key"] != flight
+            and p.get("status") != "REFUSED"
+            and start <= now < end
+        ):
+            others.append(f"{f['primary_key']} (until {end:%H:%M} UTC)")
+    if others:
+        print(
+            f"\nNote: {DRONE} has other flights planned for now: {', '.join(others)}."
+        )
+        print(
+            "The map may judge Garuda-2 against one of those instead; run again after they end for a clean demo."
+        )
+
+
+def free_udp_port(start: int) -> int:
+    for port in range(start, start + 50):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.bind(("0.0.0.0", port))
+            except OSError:
+                continue
+            return port
+    sys.exit(f"no free UDP port from {start}")
+
+
+def relay(stream: Any) -> None:
+    for line in stream:
+        print(f"  gateway: {line.rstrip()}")
+
+
+def start_gateway(binary: str, vehicles: str, port: int) -> subprocess.Popen[str]:
+    gateway = subprocess.Popen(
+        [binary, "-listen", f":{port}", "-vehicles", vehicles, "-rate-hz", "1"],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    deadline = time.monotonic() + 20
+    assert gateway.stdout is not None
+    while time.monotonic() < deadline:
+        line = gateway.stdout.readline()
+        if not line:
+            break
+        print(f"  gateway: {line.rstrip()}")
+        if "reading MAVLink" in line:
+            # Keep showing what it says (its stats every 30 s, any broker trouble).
+            threading.Thread(target=relay, args=(gateway.stdout,), daemon=True).start()
+            return gateway
+    gateway.terminate()
+    sys.exit(
+        "the gateway did not start: see its output above (S2 up? broker settings from the Makefile?)"
+    )
+
+
+def check_positions(stack: Any, wait_s: float = 20) -> None:
+    """Wait until every simulated drone has a fix in S2, as the map will show."""
+    want = {f"DRN-000{n}" for n in SIM_RADIUS_M}
+    deadline = time.monotonic() + wait_s
+    seen: set[str] = set()
+    while time.monotonic() < deadline:
+        response = stack.client.get(
+            "/v1/positions/CommercialDrone/latest",
+            params={"within_s": 15},
+            headers=stack.headers("operator"),
+        )
+        if response.status_code == 200:
+            seen = {p["primary_key"] for p in response.json()["positions"]} & want
+            if seen == want:
+                print(f"  S2 has live positions for {', '.join(sorted(seen))}")
+                return
+        time.sleep(2)
+    missing = ", ".join(sorted(want - seen)) or "?"
+    print(
+        f"  warning: no live position in S2 yet for {missing}; check the gateway's lines above"
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--api", default="http://localhost:8000")
+    parser.add_argument(
+        "--token-url",
+        default="http://localhost:8080/realms/s2/protocol/openid-connect/token",
+    )
+    parser.add_argument("--client-id", default="s2-cli")
+    parser.add_argument("--gateway", default=str(ROOT / "bin/mavlink-gateway"))
+    parser.add_argument("--vehicles", default="1=DRN-0001,2=DRN-0002,3=DRN-0003")
+    parser.add_argument(
+        "--port", type=int, default=14551, help="first UDP port to try for the gateway"
+    )
+    parser.add_argument("--minutes", type=int, default=30)
+    args = parser.parse_args()
+    sys.stdout.reconfigure(
+        line_buffering=True
+    )  # in order with the simulator's lines, also into a file
+
+    stack = flight_demo.Stack(args.api, args.token_url, args.client_id)
+    flight = record(stack, args.minutes)
+    warn_overlaps(stack, flight)
+
+    port = free_udp_port(args.port)
+    print(f"\nGateway on UDP {port}, three simulated drones for {args.minutes} min")
+    gateway = start_gateway(args.gateway, args.vehicles, port)
+    sim = subprocess.Popen(
+        [
+            "uv",
+            "run",
+            "tools/mavlink-sim/sim.py",
+            "--drones",
+            "3",
+            "--target",
+            f"127.0.0.1:{port}",
+            "--seconds",
+            str(args.minutes * 60),
+        ],
+        cwd=ROOT,
+    )
+    try:
+        check_positions(stack)
+        print(
+            "\nOpen http://localhost:5173/map (any dev user, e.g. operator):\n"
+            f"  Garuda-2 flies {flight}: inside its area and permit, below {FLIGHT_CEILING_M:g} m, no alert\n"
+            "  Garuda-1 and Garuda-3 have no flight planned: a breach each\n"
+            "Ctrl-C stops the drones and the gateway."
+        )
+        sim.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for process in (sim, gateway):
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+        for process in (sim, gateway):
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        print(
+            "\nStopped. The flight's track stays on record: replay it from the map or the flight's page."
+        )
+
+
+if __name__ == "__main__":
+    main()
