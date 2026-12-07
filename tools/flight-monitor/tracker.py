@@ -143,5 +143,11 @@ class Tracker:
             if entry.alert_id == action.alert_id:
                 entry.recorded = True
 
+    def reset(self) -> None:
+        """Forget everything: another monitor holds the lease, or this one has just taken it
+        and takes up S2's open alerts afresh."""
+        self._active.clear()
+        self._closing.clear()
+
     def open_count(self) -> int:
         return sum(1 for e in self._active.values() if e.recorded)

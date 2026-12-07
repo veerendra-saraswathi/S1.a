@@ -35,7 +35,7 @@ class AlertLike(Protocol):
 
 
 def _when(value: datetime | str) -> datetime:
-    return value if isinstance(value, datetime) else datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return value if isinstance(value, datetime) else datetime.fromisoformat(value)
 
 
 def _clock(t: datetime) -> str:

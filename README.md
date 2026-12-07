@@ -222,7 +222,9 @@ a row and closes after three clear ones, with the last time the condition held a
 worst value seen. Open alerts appear in the Workshop's triage queues
 (`openFlightBreaches`, `openFlightWarnings`), where an operator acknowledges them. The
 monitor signs in as its own service account, `s1a-monitor` (`make dev-monitor-client` in
-S2 on an older stack). It only reads telemetry and records alerts: nothing is sent to any
+S2 on an older stack). Only one monitor records at a time: the one holding S2's
+`MonitorLease`. A second one stands by and takes over within a minute of the first one
+stopping. It only reads telemetry and records alerts: nothing is sent to any
 vehicle. When a flight is closed (`make close-flight FLIGHT=...`), the closer names the
 alerts recorded on it in the flight's occurrence, and `make evidence FLIGHT=...` carries
 them in the evidence bundle. Why it works this way: S2's ADR 0017; how:

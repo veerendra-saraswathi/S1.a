@@ -66,7 +66,8 @@ Link names are the pack's (`ontologies/flight-compliance/pack.yaml`); each has a
 | `FlightTrack` | The path a flight flew, from its drone's reported positions | `trackId`, `path` (LineString), `pointCount`, `firstAt`, `lastAt` |
 | `MaintenanceRecord` | Work done on an aircraft | `kind`, `doneOn`, `doneBy`, `flightHoursAt` |
 | `Occurrence` | An incident or accident | `severity`, `occurredAt`, `reportedToRegulatorOn`, `summary` |
-| `FlightAlert` | A flying drone outside its plan or permit, or flying with none, as the flight monitor saw it (0.8.0) | `code`, `severity` (BREACH, WARNING), `status` (OPEN, CLOSED), `firstAt`, `lastAt`, `where`, `worstValue`, `acknowledged` |
+| `FlightAlert` | A flying drone outside its plan or permit, or flying with none, as the flight monitor saw it (0.8.0) | `code`, `severity` (BREACH, WARNING), `status` (OPEN, CLOSED), `firstAt`, `lastAt`, `where`, `worstValue`, `acknowledged`, `openedBy` |
+| `MonitorLease` | Which flight monitor may record alerts, and until when: one per tenant, `flight-monitor` (0.9.0) | `holder`, `renewedAt`, `expiresAt` |
 
 Documents (certificates, policies, permissions) are stored as media references, so the evidence travels with the record.
 
@@ -80,7 +81,8 @@ Every change goes through a governed action, with the same rules S2 applies ever
 | `requestFlightAuthorisation`, `recordPermissionGranted` | operations | none; the permission itself comes from the official portal |
 | `authoriseFlight` | pilot or operations | the policy decides. Agents may not request it |
 | `recordTrack`, `closeFlight`, `closeFlightWithExceedance` | the flight closer only, from telemetry (`tools/close-flight`, service account `s1a-closer`) | none. The policy compares what was flown with the authorised ceiling and window; an exceedance can only close with the action that records its `Occurrence` |
-| `openFlightAlert`, `openDroneAlert`, `closeFlightAlert` | the flight monitor only, from telemetry (`tools/flight-monitor`, service account `s1a-monitor`) | none. `monitor.rego` lets only `flight-monitor` run them, fixes each code's severity, and opens an alert once and closes only an open one |
+| `openFlightAlert`, `openDroneAlert`, `closeFlightAlert` | the flight monitor only, from telemetry (`tools/flight-monitor`, service account `s1a-monitor`) | none. `monitor.rego` lets only `flight-monitor` run them, fixes each code's severity, and opens an alert once and closes only an open one. The monitor must hold the `MonitorLease` |
+| `startMonitorLease`, `holdMonitorLease` | the flight monitor only | none. `monitor.rego`: a lease is renewed by its holder and taken by another monitor only once it has lapsed, at most 5 minutes at a time |
 | `acknowledgeFlightAlert` | operations | none |
 | `reportOccurrence`, `recordOccurrenceReported` | anyone / compliance officer | none / none |
 | `recordMaintenance` | maintenance | none; it closes the `WorkOrder` it names |
@@ -132,7 +134,9 @@ A condition that holds at two checks in a row opens a `FlightAlert`. One gone fo
 
 An alert is advisory. S2 doesn't re-check it against its own telemetry, as it does a close. The flight's close stays the judgement on record. The monitor only reads telemetry and records alerts: nothing is sent to any vehicle. Why the rules run in a monitor and not in the browser or S2's engine: S2's ADR 0017.
 
-Known limits: alerts are recorded about 10 s after a breach begins. Nothing stops two monitors from running at once. And nothing watches the monitor itself, so with it down, no alerts are recorded.
+**One monitor at a time (0.9.0).** Two monitors would each record the same condition, so a monitor must hold the tenant's `MonitorLease` to open or close an alert. S2 gives `monitor.rego` the lease through the actions' `policy_context`, and the policy refuses an alert from any other monitor. The holder renews the lease every 20 s for 60 s at a time. A second monitor reads the lease and stands by, asking for nothing, until it lapses: within a minute of the first one stopping, or at once when it stops with Ctrl-C and hands the lease over. The new holder takes up the alerts S2 still holds open, as on a restart. Each alert names the monitor that opened it (`openedBy`). A lease's times are the monitors' clocks, so its decisions re-run from their kept inputs. Monitors on two hosts whose clocks disagree by more than about 40 s could overlap, so keep their hosts in time.
+
+Known limits: alerts are recorded about 10 s after a breach begins. The lease renewals add about 4,300 audit entries a day. And nothing watches the monitor itself, so with no monitor running, no alerts are recorded. The lease's `renewedAt` shows when it last ran.
 ### The evidence bundle (C4)
 
 `tools/evidence/export.py` (`make evidence FLIGHT=...`) writes one flight's evidence to a zip. It signs in as an auditor, who must be cleared for every marking on the record, because a redacted entry can't be checked. The zip holds:
@@ -257,6 +261,7 @@ Before the first rule is marked `CONFIRMED`, a person qualified in Indian aviati
 | A4 | The map and replay read recorded alerts | Done 2026-12-06. S2's map rings each drone by its worst open `FlightAlert`, and replay lights those open at its moment. The flight rules no longer run in the browser |
 | A5 | The closer and the bundle cite alerts | Done 2026-12-07. On the Compose stack, `FLT-MAP-20261207-083807` (simulated DRN-0002 at 70 m against a 60 m ceiling) had ABOVE_CEILING recorded on it. It closed with `closeFlightWithExceedance`, and `OCC-FLT-MAP-20261207-083807-1` cites the alert. Its bundle carries the alert with its open and close entries, and VERIFIED. 10 closer tests (`make test-closer`) |
 | A6 | Decision record and documents | S2 ADR 0017; this section; the Workshop README; the operations map specification v2.0 |
+| A7 | One monitor at a time | Done 2026-12-07. Pack 0.9.0 adds `MonitorLease`, `startMonitorLease` and `holdMonitorLease`, and the alert actions name their monitor and are refused without the lease (`monitor.rego`, 157 policy tests). On the Compose stack, monitors A and B ran together: B stood by with no refusals while A recorded ABOVE_CEILING on `FLT-MAP-20261207-122216`. A was stopped mid-breach, B took the lease within a second, took up A's three open alerts and closed them after landing. No condition was recorded twice. The flight's bundle VERIFIED, 27 of 27 decisions re-run. 8 lease tests (`make test-monitor`) |
 
 Later: an EU or US profile, and SORA-style risk assessments as a rule that larger operations must meet.
 
