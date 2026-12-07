@@ -24,8 +24,12 @@ metres above take-off for ABOVE_CEILING, seconds silent for NOT_REPORTING. NOT_R
 recorded only while the drone has a flight planned for now: a drone switched off with no
 flight is not an alert. An operator acknowledges an alert in the Workshop.
 
-On start it takes up the alerts S2 still holds OPEN, so a restart neither opens them again
-nor leaves them open for ever.
+One monitor per tenant records alerts: the one holding S2's MonitorLease (lease.py). It
+renews the lease every 20 s for 60 s at a time. A second monitor started alongside stands
+by, and takes over within a minute of the first one stopping; Ctrl-C hands it over at once.
+
+On taking the lease it takes up the alerts S2 still holds OPEN, so a restart or a
+takeover neither opens them again nor leaves them open for ever.
 
 It signs in as its own service account (Keycloak client s1a-monitor, secret from
 S1A_MONITOR_SECRET): only that account holds flight-monitor, the one role S2's policy
@@ -50,6 +54,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from lease import Lease, lost_lease, monitor_id
 from rules import (
     Alert,
     Context,
@@ -111,6 +116,13 @@ class S2:
 
     def get(self, path: str, **params: Any) -> Any:
         response = self.client.get(path, params=params, headers=self._headers())
+        response.raise_for_status()
+        return response.json()
+
+    def find(self, path: str) -> dict[str, Any] | None:
+        response = self.client.get(path, headers=self._headers())
+        if response.status_code == 404:
+            return None
         response.raise_for_status()
         return response.json()
 
@@ -193,16 +205,20 @@ def check(
 # --------------------------------------------------------------------------- recording
 
 
-def record(s2: S2, action: Open | Close, contexts: dict[str, Context]) -> bool:
+def record(s2: S2, lease: Lease, action: Open | Close, contexts: dict[str, Context]) -> bool:
     """Ask S2 to record it. True once S2 holds it (including when it already did)."""
     if isinstance(action, Close):
         parameters: dict[str, Any] = {
             "alertId": action.alert_id,
+            "monitorId": lease.holder,
             "lastAt": iso(action.last_at),
         }
         if action.worst is not None:
             parameters["worstValue"] = round(action.worst, 1)
         status, reasons = s2.act("closeFlightAlert", parameters)
+        if lost_lease(reasons):
+            lease.lost(reasons)
+            return False
         done = status == 200 or any(
             "only an OPEN alert" in r or "does not exist" in r for r in reasons
         )
@@ -218,6 +234,7 @@ def record(s2: S2, action: Open | Close, contexts: dict[str, Context]) -> bool:
     a = action.alert
     parameters = {
         "alertId": action.alert_id,
+        "monitorId": lease.holder,
         "droneId": a.key,
         "code": a.code,
         "severity": a.severity,
@@ -235,6 +252,9 @@ def record(s2: S2, action: Open | Close, contexts: dict[str, Context]) -> bool:
         if permit:
             parameters["permitId"] = permit["primary_key"]
     status, reasons = s2.act(name, parameters)
+    if lost_lease(reasons):
+        lease.lost(reasons)
+        return False
     done = status == 200 or any("already exists" in r for r in reasons)
     if status == 200:
         log(f"opened {action.alert_id} {a.severity}: {a.message}")
@@ -272,11 +292,22 @@ def reconcile(s2: S2, tracker: Tracker, now: datetime) -> int:
 # --------------------------------------------------------------------------- main
 
 
-def run_once(s2: S2, tracker: Tracker) -> None:
+def run_once(s2: S2, lease: Lease, tracker: Tracker) -> None:
+    """One check, if this monitor holds the lease."""
     now = datetime.now(UTC)
+    if not lease.hold(now):
+        tracker.reset()  # standing by: whoever holds the lease keeps the alerts
+        return
+    if lease.fresh:
+        tracker.reset()
+        log(f"{reconcile(s2, tracker, now)} alert(s) still open in S2, taken up")
+        lease.fresh = False
     seen, contexts = check(s2, now)
     for action in tracker.check(seen, now):
-        if record(s2, action, contexts):
+        if not lease.held:
+            tracker.reset()
+            return
+        if record(s2, lease, action, contexts):
             tracker.recorded(action)
 
 
@@ -301,35 +332,47 @@ def main() -> None:
         os.environ.get("S1A_MONITOR_SECRET", "s1a-monitor-dev-secret"),
     )
     tracker = Tracker()
+    lease = Lease(s2, monitor_id(), log)
     try:
-        taken = reconcile(s2, tracker, datetime.now(UTC))
+        s2.get("/v1/objects/FlightAlert", limit=1)
     except (httpx.HTTPError, RuntimeError) as error:
         sys.exit(f"cannot reach S2 at {args.api}: {error}")
     log(
-        f"flight monitor: checking every {args.interval:g} s; {taken} alert(s) still open in S2. "
+        f"flight monitor {lease.holder}: checking every {args.interval:g} s while it holds the monitor lease. "
         "It reads telemetry and records alerts; nothing is sent to any vehicle."
     )
     failing = False
-    while True:
-        started = time.monotonic()
-        try:
-            run_once(s2, tracker)
-            if failing:
-                log("S2 reachable again")
-            failing = False
-        except (httpx.HTTPError, RuntimeError) as error:
-            if not failing:
-                log(f"check failed, will retry: {error}")
-            failing = True
-        if args.once:
-            return
-        try:
+    try:
+        while True:
+            started = time.monotonic()
+            try:
+                run_once(s2, lease, tracker)
+                if failing:
+                    log("S2 reachable again")
+                failing = False
+            except (httpx.HTTPError, RuntimeError) as error:
+                if not failing:
+                    log(f"check failed, will retry: {error}")
+                failing = True
+            if args.once:
+                break
             time.sleep(max(0.0, args.interval - (time.monotonic() - started)))
-        except KeyboardInterrupt:
-            log(
-                f"stopped; {tracker.open_count()} alert(s) left open in S2 for the next start"
-            )
-            return
+    except KeyboardInterrupt:
+        pass
+    stop(lease, tracker)
+
+
+def stop(lease: Lease, tracker: Tracker) -> None:
+    """Hand the lease over, leaving the open alerts in S2 for whoever takes it next."""
+    holding = lease.held
+    try:
+        lease.give_up(datetime.now(UTC))
+    except (httpx.HTTPError, RuntimeError):
+        pass  # it lapses within a minute anyway
+    if holding:
+        log(f"stopped; lease handed over, {tracker.open_count()} alert(s) left open in S2 for the next holder")
+    else:
+        log("stopped")
 
 
 if __name__ == "__main__":

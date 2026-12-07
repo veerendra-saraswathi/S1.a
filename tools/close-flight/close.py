@@ -64,7 +64,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from alerts import breaches, cite, describe, during  # noqa: E402
+from alerts import breaches, cite, describe, during
 
 
 def _load_ontology() -> Any:

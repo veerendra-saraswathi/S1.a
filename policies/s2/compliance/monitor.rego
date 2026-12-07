@@ -1,4 +1,5 @@
-# Policy for openFlightAlert, openDroneAlert and closeFlightAlert (ontologies/flight-compliance).
+# Policy for openFlightAlert, openDroneAlert and closeFlightAlert, and for the lease that keeps
+# them to one monitor, startMonitorLease and holdMonitorLease (ontologies/flight-compliance).
 #
 # Only S1.a's flight monitor runs them: the caller must hold flight-monitor, a role only the
 # monitor's service account (Keycloak client s1a-monitor) has. Alerts come from telemetry,
@@ -16,6 +17,16 @@
 #               the rest breaches
 #   opening     an alert that already exists cannot be opened again
 #   closing     only an OPEN alert closes, and not before it was first seen
+#   one monitor the monitor that opens or closes an alert must hold the tenant's
+#               MonitorLease (flight-monitor), which S2 gives this policy as
+#               input.context.lease. Two monitors would otherwise each record the same
+#               condition. A lease is renewed by its holder, and taken by another monitor
+#               only once it has lapsed, at most 5 minutes at a time.
+#
+# The lease's times are the monitors' clocks (`at` is the requester's now), so a decision
+# re-runs from its kept input; the audit entry records when S2 took it. Clocks on two hosts
+# that disagree by more than a lease's margin could let a standby take over early: run the
+# monitors on hosts kept in time.
 #
 # The monitor only reads telemetry and records alerts. Nothing is sent to any vehicle.
 #
@@ -36,15 +47,39 @@ opening if opening_for_drone
 
 closing if input.action.api_name == "closeFlightAlert"
 
-governs if opening
+alerting if opening
 
-governs if closing
+alerting if closing
+
+starting_lease if input.action.api_name == "startMonitorLease"
+
+holding_lease if input.action.api_name == "holdMonitorLease"
+
+leasing if starting_lease
+
+leasing if holding_lease
+
+governs if alerting
+
+governs if leasing
 
 is_monitor if common.has_role("flight-monitor")
 
 p := object.get(input, "parameters", {})
 
 alert := object.get(input, ["target", "properties"], null)
+
+lease_key := "flight-monitor"
+
+# The lease as S2 holds it: for the alert actions from their policy context, for the lease
+# actions as their target.
+held_lease := object.get(input, ["context", "lease", "properties"], null) if alerting
+
+held_lease := alert if leasing
+
+max_lease_ns := 300 * 1000000000
+
+ns(t) := time.parse_rfc3339_ns(t)
 
 warning_codes := {"NOT_REPORTING", "OUTSIDE_PLANNED_AREA"}
 
@@ -98,6 +133,53 @@ deny contains sprintf("openDroneAlert is for NO_FLIGHT only; open %v with openFl
 deny contains sprintf("alert %v already exists", [p.alertId]) if {
 	opening
 	alert != null
+}
+
+# --- one monitor ------------------------------------------------------------------
+
+deny contains "no monitor holds the lease: start it with startMonitorLease" if {
+	alerting
+	held_lease == null
+}
+
+deny contains sprintf("monitor %v does not hold the lease; %v does", [object.get(p, "monitorId", null), held_lease.holder]) if {
+	alerting
+	held_lease != null
+	object.get(p, "monitorId", null) != held_lease.holder
+}
+
+# --- the lease --------------------------------------------------------------------
+
+deny contains sprintf("the monitor lease is %v, not %v", [lease_key, p.leaseId]) if {
+	leasing
+	p.leaseId != lease_key
+}
+
+deny contains "a lease cannot end before it is held" if {
+	leasing
+	ns(p.until) < ns(p.at)
+}
+
+deny contains "a lease is held for at most 5 minutes at a time" if {
+	leasing
+	ns(p.until) - ns(p.at) > max_lease_ns
+}
+
+deny contains "the lease already exists: hold it with holdMonitorLease" if {
+	starting_lease
+	held_lease != null
+}
+
+deny contains "no lease yet: start it with startMonitorLease" if {
+	holding_lease
+	held_lease == null
+}
+
+deny contains sprintf("the lease is held by %v until %v", [held_lease.holder, held_lease.expiresAt]) if {
+	holding_lease
+	held_lease != null
+	held_lease.holder != p.holder
+	ns(held_lease.expiresAt) > ns(p.at)
 }
 
 # --- closing ----------------------------------------------------------------------

@@ -25,12 +25,15 @@
 # breaks its plan or permit (or flies with none) and closes it when it stops. Only the
 # monitor's service account opens and closes them (flight-monitor, monitor.rego); an
 # operator acknowledges them. Nothing here, or in the monitor, is sent to a vehicle.
+# 0.9.0 keeps it to one monitor per tenant: a monitor must hold the MonitorLease to open
+# or close an alert, and renews it while it runs. A second monitor stands by until the
+# lease lapses, then takes it and the open alerts with it (monitor.rego).
 #
 # Apply it to a running S2 engine (needs core-fleet and drone-engineering first):
 #   make apply-compliance
 
 name: flight-compliance
-version: 0.8.0
+version: 0.9.0
 description: Registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
 requires: [core-fleet, drone-engineering]
 
@@ -240,6 +243,19 @@ object_types:
       - {api_name: worstValue, display_name: Worst value, data_type: double}
       - {api_name: acknowledged, display_name: Acknowledged, data_type: boolean}
       - {api_name: acknowledgeNote, display_name: Acknowledgement note, data_type: string}
+      - {api_name: openedBy, display_name: Opened by monitor, data_type: string}
+
+  - api_name: MonitorLease
+    display_name: Monitor lease
+    description: >-
+      Which flight monitor may record alerts, and until when. One per tenant (flight-monitor).
+      The monitor holding it renews it while it runs; another may take it once it lapses.
+    ui: {icon: clock, color: "#475569"}
+    properties:
+      - {api_name: leaseId, display_name: Lease, data_type: string, is_primary_key: true}
+      - {api_name: holder, display_name: Held by, data_type: string, is_title: true, is_required: true}
+      - {api_name: renewedAt, display_name: Renewed at, data_type: timestamp, is_required: true}
+      - {api_name: expiresAt, display_name: Expires at, data_type: timestamp, is_required: true}
 
 link_types:
   - api_name: registers
@@ -907,9 +923,10 @@ action_types:
     parameters:
       type: object
       additionalProperties: false
-      required: [alertId, droneId, flightId, code, severity, message, firstAt]
+      required: [alertId, monitorId, droneId, flightId, code, severity, message, firstAt]
       properties:
         alertId: {type: string, minLength: 1}
+        monitorId: {type: string, minLength: 1}
         droneId: {type: string, minLength: 1}
         code: {type: string, minLength: 1}
         severity: {type: string, enum: [BREACH, WARNING]}
@@ -918,7 +935,11 @@ action_types:
         where: {type: object}
         flightId: {type: string, minLength: 1}
         permitId: {type: string, minLength: 1}
-    policy_path: s2/compliance/monitor  # the monitor's alone
+    policy_path: s2/compliance/monitor  # the monitor's alone, while it holds the lease
+    policy_context:
+      lease:
+        object_type: MonitorLease
+        key: flight-monitor
     edits:
       - op: create_object
         object_type: FlightAlert
@@ -933,6 +954,7 @@ action_types:
           permitId: "{{ params.permitId }}"
           firstAt: "{{ params.firstAt }}"
           where: "{{ params.where }}"
+          openedBy: "{{ params.monitorId }}"
       - op: create_link
         object_type: FlightAlert
         target: "{{ params.alertId }}"
@@ -951,9 +973,10 @@ action_types:
     parameters:
       type: object
       additionalProperties: false
-      required: [alertId, droneId, code, severity, message, firstAt]
+      required: [alertId, monitorId, droneId, code, severity, message, firstAt]
       properties:
         alertId: {type: string, minLength: 1}
+        monitorId: {type: string, minLength: 1}
         droneId: {type: string, minLength: 1}
         code: {type: string, minLength: 1}
         severity: {type: string, enum: [BREACH, WARNING]}
@@ -961,6 +984,10 @@ action_types:
         firstAt: {type: string, format: date-time}
         where: {type: object}
     policy_path: s2/compliance/monitor
+    policy_context:
+      lease:
+        object_type: MonitorLease
+        key: flight-monitor
     edits:
       - op: create_object
         object_type: FlightAlert
@@ -973,6 +1000,7 @@ action_types:
           droneId: "{{ params.droneId }}"
           firstAt: "{{ params.firstAt }}"
           where: "{{ params.where }}"
+          openedBy: "{{ params.monitorId }}"
       - op: create_link
         object_type: FlightAlert
         target: "{{ params.alertId }}"
@@ -986,12 +1014,17 @@ action_types:
     parameters:
       type: object
       additionalProperties: false
-      required: [alertId, lastAt]
+      required: [alertId, monitorId, lastAt]
       properties:
         alertId: {type: string, minLength: 1}
+        monitorId: {type: string, minLength: 1}
         lastAt: {type: string, format: date-time}
         worstValue: {type: number}
     policy_path: s2/compliance/monitor
+    policy_context:
+      lease:
+        object_type: MonitorLease
+        key: flight-monitor
     edits:
       - op: modify_object
         object_type: FlightAlert
@@ -1019,6 +1052,54 @@ action_types:
         assign:
           acknowledged: true
           acknowledgeNote: "{{ params.note }}"
+
+# The one-monitor lease. A monitor starts it once per tenant, then holds it: renewing its
+# own, or taking one that has lapsed. Holding it with until = at hands it over at once.
+  - api_name: startMonitorLease
+    display_name: Start monitor lease
+    description: Create the tenant's flight-monitor lease, held by the monitor that creates it. The flight monitor's alone.
+    target_object_type: MonitorLease
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [leaseId, holder, at, until]
+      properties:
+        leaseId: {type: string, const: flight-monitor}
+        holder: {type: string, minLength: 1}
+        at: {type: string, format: date-time}
+        until: {type: string, format: date-time}
+    policy_path: s2/compliance/monitor
+    edits:
+      - op: create_object
+        object_type: MonitorLease
+        target: "{{ params.leaseId }}"
+        assign:
+          holder: "{{ params.holder }}"
+          renewedAt: "{{ params.at }}"
+          expiresAt: "{{ params.until }}"
+
+  - api_name: holdMonitorLease
+    display_name: Hold monitor lease
+    description: Renew the flight-monitor lease, take it once it has lapsed, or give it up (until = at). The flight monitor's alone.
+    target_object_type: MonitorLease
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [leaseId, holder, at, until]
+      properties:
+        leaseId: {type: string, const: flight-monitor}
+        holder: {type: string, minLength: 1}
+        at: {type: string, format: date-time}
+        until: {type: string, format: date-time}
+    policy_path: s2/compliance/monitor
+    edits:
+      - op: modify_object
+        object_type: MonitorLease
+        target: "{{ params.leaseId }}"
+        assign:
+          holder: "{{ params.holder }}"
+          renewedAt: "{{ params.at }}"
+          expiresAt: "{{ params.until }}"
 
 triage_rules:
   - api_name: insuranceExpiringSoon
