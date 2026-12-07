@@ -28,12 +28,14 @@
 # 0.9.0 keeps it to one monitor per tenant: a monitor must hold the MonitorLease to open
 # or close an alert, and renews it while it runs. A second monitor stands by until the
 # lease lapses, then takes it and the open alerts with it (monitor.rego).
+# 0.10.0 watches the monitor: the triage queue flightMonitorStopped lists the lease once it
+# has lapsed, which means no monitor is running and no alerts are being recorded.
 #
 # Apply it to a running S2 engine (needs core-fleet and drone-engineering first):
 #   make apply-compliance
 
 name: flight-compliance
-version: 0.9.0
+version: 0.10.0
 description: Registrations, certificates, insurance, permissions, flights, maintenance and occurrences.
 requires: [core-fleet, drone-engineering]
 
@@ -1157,3 +1159,13 @@ triage_rules:
       - {property: status, op: eq, value: OPEN}
       - {property: severity, op: eq, value: WARNING}
     actions: [acknowledgeFlightAlert]
+
+  # The monitor renews its lease every 20 s for 60 s. A lease past its expiry means no
+  # monitor has run for at least 40 s: no alerts are being recorded, whatever the map shows.
+  - api_name: flightMonitorStopped
+    display_name: Flight monitor not running
+    description: No flight monitor holds the lease, so no flight alerts are being recorded. Start one (make monitor in S1.a); it takes up the open alerts.
+    object_type: MonitorLease
+    severity: critical
+    when:
+      - {property: expiresAt, op: lt, value: {days_from_now: 0}}
