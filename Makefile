@@ -76,7 +76,7 @@ REPORT   ?= $(CONNECTORS)/examples/TR-HILS-0058.json
 RECORD   ?= $(CONNECTORS)/examples/BLD-FC-2026.11.4.json
 
 .DEFAULT_GOAL := help
-.PHONY: help soak test test-gateway test-gateway-linux test-connectors ontology-client check-contract test-policy test-compliance install-policy apply-compliance flight-demo map-demo monitor test-monitor close-flight evidence verify-evidence check-history test-evidence build build-can run run-dry \
+.PHONY: help soak test test-gateway test-gateway-linux test-connectors ontology-client check-contract test-policy test-compliance install-policy apply-compliance flight-demo map-demo monitor test-monitor close-flight test-closer evidence verify-evidence check-history test-evidence build build-can run run-dry \
         sim sitl-image sitl sitl-gw sitl-fly sitl-stop sitl-fleet sitl-fleet-gw sitl-fleet-fly sitl-fleet-stop pipeline pipeline-dry can-dry can-run can-golden bench bench-go seed seed-dry submit-bench submit-bench-dry submit-build submit-build-dry gate \
         golden lint fmt clean
 
@@ -139,6 +139,9 @@ test-monitor:  ## the flight monitor's rules (the operations map's cases) and wh
 close-flight:  ## close an authorised flight from its telemetry: make close-flight FLIGHT=FLT-DEMO-0002
 	@test -n "$(FLIGHT)" || { echo "set FLIGHT, e.g. make close-flight FLIGHT=FLT-DEMO-0002"; exit 1; }
 	uv run tools/close-flight/close.py $(FLIGHT)
+
+test-closer:  ## which of the flight monitor's alerts the closer cites in an occurrence, and how
+	uv run --quiet --with pytest pytest -q tools/close-flight
 
 evidence:  ## export a flight's evidence bundle into evidence/, as the auditor: make evidence FLIGHT=FLT-DEMO-0008
 	@test -n "$(FLIGHT)" || { echo "set FLIGHT, e.g. make evidence FLIGHT=FLT-DEMO-0008"; exit 1; }

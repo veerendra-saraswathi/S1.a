@@ -223,7 +223,10 @@ worst value seen. Open alerts appear in the Workshop's triage queues
 (`openFlightBreaches`, `openFlightWarnings`), where an operator acknowledges them. The
 monitor signs in as its own service account, `s1a-monitor` (`make dev-monitor-client` in
 S2 on an older stack). It only reads telemetry and records alerts: nothing is sent to any
-vehicle.
+vehicle. When a flight is closed (`make close-flight FLIGHT=...`), the closer names the
+alerts recorded on it in the flight's occurrence, and `make evidence FLIGHT=...` carries
+them in the evidence bundle. Why it works this way: S2's ADR 0017; how:
+[docs/compliance-record.md](docs/compliance-record.md).
 
 For the bench side, `make can-dry` runs a simulated DroneCAN gimbal rig through the CAN
 gateway and prints what it would publish; `make can-run` publishes it live.

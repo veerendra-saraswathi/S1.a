@@ -20,6 +20,9 @@ pilot's record carries personal data, marked pii), and collects:
 * every document (certificate, permit, insurance policy) a bundled entry or the record
   names by `s2-document:sha256:<hex>`, the file itself, checked against its digest, with
   the entry that records who stored it;
+* the alerts S1.a's flight monitor recorded on the flight (FlightAlert), with the entries
+  that opened, closed and acknowledged them, so the bundle shows what was seen in the air
+  beside what the closer found afterwards;
 * the Rego modules S2's policy engine is serving;
 * the flight and its linked objects as they stand now, and the audit chain's head.
 
@@ -46,7 +49,7 @@ import httpx
 FORMAT = "s2-flight-evidence/1"
 DECISIONS = {"action.requested", "action.executed", "action.denied", "action.failed", "action.rejected"}
 DOCUMENT_REF = re.compile(r"s2-document:sha256:([0-9a-f]{64})")
-FLIGHT_LINKS = ["flownBy", "pilotedBy", "flewBuild", "authorisedBy", "tracks", "occurrences"]
+FLIGHT_LINKS = ["flownBy", "pilotedBy", "flewBuild", "authorisedBy", "tracks", "occurrences", "alerts"]
 
 
 class S2:

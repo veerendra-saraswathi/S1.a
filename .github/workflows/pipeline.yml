@@ -64,6 +64,10 @@ jobs:
       - name: Flight monitor tests
         run: make test-monitor
 
+      # Which of the monitor's alerts the flight closer cites in an occurrence.
+      - name: Flight closer tests
+        run: make test-closer
+
       - name: Build, test, fly SITL, write the record
         run: uv run tools/pipeline/pipeline.py --sitl dry
 

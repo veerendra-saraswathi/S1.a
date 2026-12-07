@@ -40,6 +40,11 @@ closer refuses when:
                                   flight with a hole in it, or two back to back, is unknown
 
 S2's policy refuses the same cases from its own telemetry (series gaps).
+
+It also reads the alerts S1.a's flight monitor recorded on the flight while it was in the
+air (FlightAlert, linked by alertOn) and names them: in the Occurrence's summary, after
+what the closer found, and on its output. They do not choose the action; a breach the
+monitor saw that S2's policy does not find is printed as a disagreement (alerts.py).
 """
 
 from __future__ import annotations
@@ -56,6 +61,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from alerts import breaches, cite, describe, during  # noqa: E402
 
 
 def _load_ontology() -> Any:
@@ -340,6 +349,10 @@ def close(onto: Any, flight: str) -> None:
     if landed > end:
         found.append((end, f"it was still airborne at {iso(end)}, when its window closed"))
 
+    # What the flight monitor recorded while it flew: cited in the occurrence, and printed.
+    # They do not choose the action; S2's policy judges on its own telemetry.
+    alerts = during(onto.flight.alerts(flight), takeoff, landed)
+
     key = f"close-flight:{flight}"
     occurrence: dict[str, Any] = {}
     try:
@@ -348,7 +361,11 @@ def close(onto: Any, flight: str) -> None:
             occurrence = {
                 "occurrence_id": f"OCC-{flight}-1",
                 "occurred_at": iso(min(t for t, _ in found)),
-                "summary": "Outside its authorisation: " + "; ".join(why for _, why in found),
+                "summary": " ".join(
+                    part
+                    for part in ("Outside its authorisation: " + "; ".join(why for _, why in found) + ".", cite(alerts))
+                    if part
+                ),
                 "severity": "INCIDENT",
             }
             onto.actions.close_flight_with_exceedance(**flown, **occurrence, idempotency_key=key)
@@ -363,6 +380,17 @@ def close(onto: Any, flight: str) -> None:
     print(f"  {action}: {flight} FLOWN")
     if found:
         print(f"  {occurrence['occurrence_id']} recorded: {occurrence['summary']}")
+    if alerts:
+        print(f"  the flight monitor's alerts while it flew ({len(alerts)}):")
+        for a in alerts:
+            print(f"    {describe(a)}: {a.message}")
+    else:
+        print("  the flight monitor recorded no alerts while it flew")
+    if not found and breaches(alerts):
+        print(
+            "  NOTE: the monitor recorded a breach that the closer and S2's policy did not find in the"
+            " telemetry and track; the flight closed clean. Look at the alerts above."
+        )
 
 
 if __name__ == "__main__":

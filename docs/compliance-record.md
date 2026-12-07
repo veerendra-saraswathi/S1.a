@@ -45,6 +45,8 @@ flowchart LR
     F -- flewBuild --> B[SoftwareBuild]
     F -- flownFor --> M[InspectionMission]
     O[Occurrence] -- occurredOn --> F
+    AL[FlightAlert] -- alertOn --> F
+    AL -- raisedFor --> D
     MR[MaintenanceRecord] -- maintains --> D
     MR -- recordsWork --> WO[WorkOrder]
     O -. may open .-> WO
@@ -64,6 +66,7 @@ Link names are the pack's (`ontologies/flight-compliance/pack.yaml`); each has a
 | `FlightTrack` | The path a flight flew, from its drone's reported positions | `trackId`, `path` (LineString), `pointCount`, `firstAt`, `lastAt` |
 | `MaintenanceRecord` | Work done on an aircraft | `kind`, `doneOn`, `doneBy`, `flightHoursAt` |
 | `Occurrence` | An incident or accident | `severity`, `occurredAt`, `reportedToRegulatorOn`, `summary` |
+| `FlightAlert` | A flying drone outside its plan or permit, or flying with none, as the flight monitor saw it (0.8.0) | `code`, `severity` (BREACH, WARNING), `status` (OPEN, CLOSED), `firstAt`, `lastAt`, `where`, `worstValue`, `acknowledged` |
 
 Documents (certificates, policies, permissions) are stored as media references, so the evidence travels with the record.
 
@@ -77,6 +80,8 @@ Every change goes through a governed action, with the same rules S2 applies ever
 | `requestFlightAuthorisation`, `recordPermissionGranted` | operations | none; the permission itself comes from the official portal |
 | `authoriseFlight` | pilot or operations | the policy decides. Agents may not request it |
 | `recordTrack`, `closeFlight`, `closeFlightWithExceedance` | the flight closer only, from telemetry (`tools/close-flight`, service account `s1a-closer`) | none. The policy compares what was flown with the authorised ceiling and window; an exceedance can only close with the action that records its `Occurrence` |
+| `openFlightAlert`, `openDroneAlert`, `closeFlightAlert` | the flight monitor only, from telemetry (`tools/flight-monitor`, service account `s1a-monitor`) | none. `monitor.rego` lets only `flight-monitor` run them, fixes each code's severity, and opens an alert once and closes only an open one |
+| `acknowledgeFlightAlert` | operations | none |
 | `reportOccurrence`, `recordOccurrenceReported` | anyone / compliance officer | none / none |
 | `recordMaintenance` | maintenance | none; it closes the `WorkOrder` it names |
 
@@ -114,6 +119,20 @@ Limits, written on the record:
 - **S2 computes the figures.** Both close actions name the drone. Their policy context asks S2 for the drone's height above take-off (`relativeAltitude`) from its own telemetry over three windows: the flight as claimed, the two minutes before take-off, and the two minutes after landing. `close.rego` judges the ceiling on S2's maximum. It refuses a close when the drone isn't the flight's, when take-off or landing is more than 1 s from S2's first and last points above 1 m, when the height differs from S2's by more than 0.5 m, or when S2 shows the drone airborne either side. It also refuses when S2 has no telemetry or can't summarise it. Whoever holds the closer's secret can no longer close a flight on made-up figures.
 - **No telemetry either side counts as on the ground.** A drone that reported nothing in the two minutes before take-off or after landing passes those checks. S2 can't judge what was never reported, so a flight flown with its gateway off leaves no figures to judge at all.
 - **The track and the area.** Before closing, the closer reads the drone's positions from take-off to landing (`GET .../positions`, added to S2 for this) and records them as a `FlightTrack` (`recordTrack`). Both close actions name the track. The policy checks that it belongs to the flight, and asks PostGIS whether it lies inside the flight's planned area: leaving it is an exceedance. A flight planned without an area, which only a green-zone flight can be, has none to leave. The closer checks the same thing itself, to choose the action and describe the occurrence, and S2's answer decides.
+- **It cites the flight monitor's alerts.** The closer reads the `FlightAlert`s recorded on the flight (`alertOn`) that were open while it was airborne, allowing two of the monitor's checks (10 s) either side. It names them at the end of the `Occurrence`'s summary and lists them on its output. They don't choose the action: S2's policy judges on its own telemetry. If the monitor recorded a breach the close doesn't find, the closer closes the flight clean and prints the disagreement for a person to look at.
+
+### Flight alerts in the air (A1–A5)
+
+`tools/flight-monitor` (`make monitor`, and part of `make map-demo`) applies the operations map's rules to live drones, every 5 s, for the whole fleet. It reads each drone's newest position and height above take-off (S2's `GET /v1/timeseries/{type}/{property}/latest`), then each live drone's flights for today and their permits. It checks, against the flight that started last and covers now:
+
+- **Breaches:** NO_FLIGHT, OUTSIDE_TIME, NOT_AUTHORISED, PERMIT_NOT_GRANTED, OUTSIDE_PERMIT_WINDOW, OUTSIDE_PERMIT_AREA and ABOVE_CEILING (the lower of the plan's and the permit's).
+- **Warnings:** OUTSIDE_PLANNED_AREA, and NOT_REPORTING (only while a flight is planned for now).
+
+A condition that holds at two checks in a row opens a `FlightAlert`. One gone for three checks closes it, with the last time it held and its worst value. On start, the monitor takes up the alerts S2 still holds open. The alerts appear in the triage queues `openFlightBreaches` and `openFlightWarnings`, where an operator acknowledges them, and on S2's map and replay. The flight closer cites them in the `Occurrence`, and the evidence bundle carries them.
+
+An alert is advisory. S2 doesn't re-check it against its own telemetry, as it does a close. The flight's close stays the judgement on record. The monitor only reads telemetry and records alerts: nothing is sent to any vehicle. Why the rules run in a monitor and not in the browser or S2's engine: S2's ADR 0017.
+
+Known limits: alerts are recorded about 10 s after a breach begins. Nothing stops two monitors from running at once. And nothing watches the monitor itself, so with it down, no alerts are recorded.
 ### The evidence bundle (C4)
 
 `tools/evidence/export.py` (`make evidence FLIGHT=...`) writes one flight's evidence to a zip. It signs in as an auditor, who must be cleared for every marking on the record, because a redacted entry can't be checked. The zip holds:
@@ -122,6 +141,7 @@ Limits, written on the record:
 - **The evidence the gate saw.** Every object in those decisions' inputs is evidence: the registration, the type certificate, insurance, maintenance records, the pilot and their certificates, the permit, the build and the track. The zip carries every audit entry that wrote one of these objects, or linked it to the aircraft, with each execution's request and approval. So it shows who entered each piece of evidence and who checked it. The flight and its aircraft are the subjects. Their state as the gate saw it is in the inputs, so their own unrelated writes, such as the aircraft's position updates, are left out.
 - **The inputs.** The exact input each decision was given. S2 now keeps it, append-only, under its SHA-256, and the decision's audit entry cites that digest, so the hash chain commits to what the policy saw (S2 `docs/architecture/audit-hash.md`).
 - **The policies.** Each decision's audit entry names the revision of the policies that made it. A revision is the SHA-256 of the Rego, and S2 keeps every revision's modules, append-only. The bundle carries every revision its decisions cite. It also carries the Rego served at export, for decisions made before S2 recorded revisions.
+- **The alerts.** The `FlightAlert`s recorded on the flight, with the audit entries that opened, closed and acknowledged them. What was seen in the air sits beside what the closer found afterwards.
 - **The state at export.** The flight and its linked objects, and the chain's head and S2's own verification of it.
 - **The anchor.** S2's action executor anchors each audit chain every few minutes. It writes the Merkle root of the chain's entry hashes to a bucket with S3 Object Lock, in compliance mode, so nobody can change or delete it before its retention ends. The exporter waits for an anchor that covers every bundled entry, then adds that anchor exactly as written, where it was written, and each entry's inclusion proof against it.
 
@@ -231,6 +251,12 @@ Before the first rule is marked `CONFIRMED`, a person qualified in Indian aviati
 | C5 | The closer's own identity | Done 2026-12-02. The closer signs in as service account `s1a-closer`, holding `flight-closer` and no operator role. Pack 0.6.0 puts `recordTrack` under `close.rego`, which lets only that role run the three closing actions. On the Compose stack, simulated DRN-0002 flew FLT-DEMO-0010 to 55 m against a 60 m ceiling. It closed plainly, with both actions recorded as the service, and its bundle VERIFIED (4 of 4 decisions re-run). An operator's `recordTrack` was refused, and so was the closer's `groundDrone`. Needs S2 branch `flight-closer` |
 | C6 | S2 computes the flight's figures | Done 2026-12-02. S2's `policy_context` gains `series`, summaries of an object's telemetry over windows the parameters give. Pack 0.7.0 adds `droneId` to both close actions and asks S2 for the drone's height over the claimed flight and two minutes either side. `close.rego` judges on S2's figures and refuses the closer's when they differ. On the Compose stack, FLT-DEMO-0011 (simulated DRN-0002, 55 m) was refused with a forged 30 m ("S2's telemetry shows 55 m") and then closed plainly. Its bundle VERIFIED, the refusal included (5 of 5 decisions re-run). 115 policy tests. Needs S2 branch `flight-figures` |
 | C7 | Stored documents | Done 2026-12-02. S2 keeps documents under their SHA-256 (migration 0010, `POST/GET /v1/documents`, markings, a check against the digest on every read). Records may name only stored documents. The demo stores a labelled demo text for each record that takes one. Bundles carry the files, and the verifier checks them against the digests the chain names. On the Compose stack, insurance `POL-DEMO-14` was recorded with its document, and FLT-DEMO-0012's bundle VERIFIED with it (1 document, named by the chain). A copy with the document's `validUntil` changed and the manifest rebuilt FAILED. Needs S2 branch `stored-documents` |
+| A1 | Flight alerts as records | Done 2026-12-06. Pack 0.8.0 adds `FlightAlert`, its links and the monitor's actions under `monitor.rego`; S2 adds the `s1a-monitor` account. Typed client regenerated |
+| A2 | Latest reading for a whole fleet | Done 2026-12-06. S2 serves `GET /v1/timeseries/{type}/{property}/latest`, in one query, under the property's markings |
+| A3 | The flight monitor | Done 2026-12-06. `tools/flight-monitor`, `make monitor`, started by `make map-demo`. Opens after two failing checks, closes after three clear ones, takes up open alerts on restart. Live: NO_FLIGHT breaches for Garuda-1 and Garuda-3 recorded and closed |
+| A4 | The map and replay read recorded alerts | Done 2026-12-06. S2's map rings each drone by its worst open `FlightAlert`, and replay lights those open at its moment. The flight rules no longer run in the browser |
+| A5 | The closer and the bundle cite alerts | Done 2026-12-07. On the Compose stack, `FLT-MAP-20261207-083807` (simulated DRN-0002 at 70 m against a 60 m ceiling) had ABOVE_CEILING recorded on it. It closed with `closeFlightWithExceedance`, and `OCC-FLT-MAP-20261207-083807-1` cites the alert. Its bundle carries the alert with its open and close entries, and VERIFIED. 10 closer tests (`make test-closer`) |
+| A6 | Decision record and documents | S2 ADR 0017; this section; the Workshop README; the operations map specification v2.0 |
 
 Later: an EU or US profile, and SORA-style risk assessments as a rule that larger operations must meet.
 
