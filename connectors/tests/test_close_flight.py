@@ -53,6 +53,7 @@ class FakeS2:
         self.calls: list[tuple[str, str, Any]] = []
         self.actions: list[tuple[str, dict[str, Any], str | None]] = []
         self.others: list[dict[str, Any]] = []  # the drone's other flights
+        self.alerts: list[dict[str, Any]] = []  # FlightAlerts the monitor recorded on FLT-1
         # One point every 2 s for an hour. On the ground until 10:05, up to `peak_m` at
         # 10:12, down by 10:19; above 1 m (at 100 m peak) from 10:05:06 to 10:18:54.
         self.height = [(T0 + timedelta(seconds=2 * i), 0.0) for i in range(1800)]
@@ -110,6 +111,8 @@ class FakeS2:
                     "CommercialDrone", "DRN-1", {"droneId": "DRN-1", "callSign": "Kestrel", "status": "READY"}
                 )
             ]
+        if path == "/v1/objects/Flight/FLT-1/links/alerts":
+            return self.alerts
         if path == f"{drone}/links/flights":
             return [self.flight, *self.others]
         if path in (f"{drone}/timeseries/relativeAltitude", f"{drone}/timeseries/armed"):
@@ -147,6 +150,23 @@ class FakeS2:
                 ],
             }
         raise AssertionError(f"unexpected {method} {path}")
+
+
+def alert(key: str, code: str, severity: str, first_s: float, last_s: float | None) -> dict[str, Any]:
+    """A FlightAlert on FLT-1, first seen T0 + first_s, last seen T0 + last_s (None: still open)."""
+    props: dict[str, Any] = {
+        "alertId": key,
+        "message": f"{code} on FLT-1",
+        "code": code,
+        "severity": severity,
+        "status": "OPEN" if last_s is None else "CLOSED",
+        "droneId": "DRN-1",
+        "flightId": "FLT-1",
+        "firstAt": iso(T0 + timedelta(seconds=first_s)),
+    }
+    if last_s is not None:
+        props["lastAt"] = iso(T0 + timedelta(seconds=last_s))
+    return obj("FlightAlert", key, props)
 
 
 @pytest.fixture(scope="module")
@@ -246,3 +266,28 @@ def test_an_unobserved_landing_is_refused(closer: Any) -> None:
     s2 = FakeS2(peak_m=100.0)
     s2.lose(900, 3600)  # nothing after 10:15
     refused(closer, s2, r"stops at 2026-12-01T10:14:58.000Z with the drone still .* m up: the landing")
+
+
+def test_the_occurrence_cites_the_monitors_alerts_while_it_flew(closer: Any) -> None:
+    # Airborne from 10:05:06 to 10:18:54. One alert inside that, one long after landing.
+    s2 = FakeS2(peak_m=130.0)
+    s2.alerts = [
+        alert("ALT-CEIL", "ABOVE_CEILING", "BREACH", 700, 760),
+        alert("ALT-LATE", "NOT_REPORTING", "WARNING", 1300, None),
+    ]
+    closer.close(closer.ontology.Ontology(s2), "FLT-1")
+    (_, _, _), (close, params, _) = s2.actions
+    assert close == "closeFlightWithExceedance"
+    assert params["summary"].endswith(
+        "The flight monitor recorded 1 alert: ALT-CEIL (ABOVE_CEILING, breach, 10:11:40Z to 10:12:40Z)"
+    )
+    assert "ALT-LATE" not in params["summary"]
+
+
+def test_a_breach_the_close_does_not_find_is_reported_not_acted_on(closer: Any, capsys: Any) -> None:
+    s2 = FakeS2(peak_m=100.0)
+    s2.alerts = [alert("ALT-CEIL", "ABOVE_CEILING", "BREACH", 700, 760)]
+    closer.close(closer.ontology.Ontology(s2), "FLT-1")
+    assert [a for a, _, _ in s2.actions] == ["recordTrack", "closeFlight"]
+    out = capsys.readouterr().out
+    assert "ALT-CEIL (ABOVE_CEILING, breach" in out and "NOTE: the monitor recorded a breach" in out
