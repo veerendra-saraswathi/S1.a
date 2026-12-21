@@ -254,23 +254,39 @@ help` lists every target. Flags, published metrics and known limits are in the
 ## Civilian use
 
 Samanvaya is built for civilian commercial work: inspection of utilities, bridges, tunnels
-and mines; precision agriculture; warehouse and site logistics; surveying; search and
-rescue and disaster response. Every requirement is written against one of these uses.
-A requirement that cannot name a civilian use is not taken on.
+and mines; precision agriculture, including night alerts when wild animals enter
+farmland; warehouse and site logistics; surveying; wildfire response, including thermal
+mapping and water or retardant drops; search and rescue and disaster response, including
+floods, landslides and collapsed buildings. Every requirement is written against one of
+these uses. A requirement that cannot name a civilian use is not taken on.
 
 Samanvaya does not build, and will not accept changes that add:
 
-- detection, tracking or identification of people as a target, or surveillance of people
-- weapons, payload release or anything meant to cause harm
+- detection, tracking or identification of people as a target, or surveillance of people.
+  Finding people in a declared search-and-rescue or disaster operation is allowed:
+  rescuers receive locations, not identities, and the data is kept only for that operation
+- weapons, or anything meant to harm people or animals. Water, retardant, spray, seed and
+  relief supplies are civilian payloads: the vehicle's pilot or its own controller arms
+  and triggers the release, and Samanvaya may only suggest where
+- animal detection used for hunting or culling. It warns farmers and helps keep animals
+  away from crops and livestock
 - jamming, spoofing or any other electronic attack, or operation in contested airspace
 - a command path from S1.a, S2 or an AI agent into a vehicle's control loop. The gateways
   are receive-only, and a vehicle's own controller and its pilot own its safety
 
 Two modules are easily read the wrong way, so their uses are fixed here. **M1** navigates
-without GNSS where satellites cannot reach: in tunnels, culverts and mines, under bridges,
-indoors, and at night for search and rescue. **M5** simulates civilian missions in civil
-airspace: inspection, survey, delivery and response. A mixed team of aerial and ground
-robots, if one is added, works a farm, a warehouse, a survey site or a disaster area.
+without GNSS where satellites cannot reach or cannot be trusted: in tunnels, culverts and
+mines, under bridges, indoors, under smoke, in deep valleys, in collapsed buildings, and at
+night for farm and rescue work. **M5** simulates civilian missions in civil airspace:
+inspection, survey, delivery, wildfire and flood response. A 3D simulation platform such as
+Unity may render those scenes, train pilots and produce synthetic training data; it drives
+simulated vehicles only and reads live telemetry, never commands a real one. A mixed team
+of aerial and ground robots, if one is added, works a farm, a warehouse, a survey site or a
+disaster area.
+
+Flights still need the operator's own permissions: beyond-visual-line-of-sight and
+heavy-payload operations need the civil aviation authority's approval in each country
+flown, such as DGCA in India.
 
 Documents describe each capability by what it does, not by a product it resembles.
 
