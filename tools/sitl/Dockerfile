@@ -7,13 +7,15 @@
 #   docker build -t s1a-sitl-copter tools/sitl        (or: make sitl-image)
 #
 # To move to a newer stable build, update both URLs and digests together. The params
-# file comes from the commit the binary was built from, which
-# https://firmware.ardupilot.org/Copter/stable/SITL_x86_64_linux_gnu/git-version.txt names.
+# file comes from the commit the binary was built from, which git-version.txt beside the
+# binary names. The URL names the version: plain "stable" moves on with every release.
+# ArduPilot can still rebuild the newest release in place, as it did on 2026-12-19: if
+# the digest fails, check that git-version.txt names the same commit, then update it.
 FROM debian:bookworm-slim
 
-# ArduCopter stable, built 2026-11-19 from ardupilot@d9c5097c.
-ADD --checksum=sha256:0cab7ddc9e9f1ef7f7c88138fcf925824fb952eb15e4f69cd6c8ef9210e25bf0 \
-    https://firmware.ardupilot.org/Copter/stable/SITL_x86_64_linux_gnu/arducopter /sitl/arducopter
+# ArduCopter 4.7.3, rebuilt 2026-12-19 from ardupilot@d9c5097c.
+ADD --checksum=sha256:37e8502e9dd7ed19f4e825c37e2992f4128d41f1cc92837c1dc07a172b62cb1e \
+    https://firmware.ardupilot.org/Copter/stable-4.7.3/SITL_x86_64_linux_gnu/arducopter /sitl/arducopter
 # ArduPilot's default SITL parameters for a copter, from the same commit.
 ADD --checksum=sha256:5e01345b45d1c6190b28bece5638bbdd4cf1cce35e05bbbf480ab24d2b51aa0e \
     https://raw.githubusercontent.com/ArduPilot/ardupilot/d9c5097c3d8333435712ffed86bca8ce00c4bb46/Tools/autotest/default_params/copter.parm /sitl/copter.parm
